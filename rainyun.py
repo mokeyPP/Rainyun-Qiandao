@@ -301,12 +301,173 @@ def dismiss_modal_confirm(driver, timeout):
         except Exception:
             return False
 
+REWARD_DIALOG_MARKERS = ["选择今日奖励", "每天可任选一种奖励", "选择奖励"]
+
+REWARD_PROBE_JS = r"""
+const markers = arguments[0];
+const visible = e => !!(e.getClientRects().length);
+const norm = s => (s || '').replace(/\s+/g, '');
+const nodes = Array.from(document.querySelectorAll('div,section,p,span,h1,h2,h3,h4,header'));
+let best = null;
+for (const e of nodes) {
+    if (!visible(e)) continue;
+    const t = norm(e.textContent);
+    if (!t || t.length > 80) continue;
+    if (markers.some(m => t.includes(m))) {
+        if (!best || t.length < norm(best.textContent).length) best = e;
+    }
+}
+return !!best;
+"""
+
+REWARD_CLICK_JS = r"""
+const pref = arguments[0];
+const markers = arguments[1];
+const visible = e => !!(e.getClientRects().length);
+const norm = s => (s || '').replace(/\s+/g, '');
+
+// 1) 定位「选择今日奖励」弹窗
+const all = Array.from(document.querySelectorAll('div,section,p,span,h1,h2,h3,h4,header'));
+let anchor = null;
+for (const e of all) {
+    if (!visible(e)) continue;
+    const t = norm(e.textContent);
+    if (!t || t.length > 80) continue;
+    if (markers.some(m => t.includes(m))) {
+        if (!anchor || t.length < norm(anchor.textContent).length) anchor = e;
+    }
+}
+if (!anchor) return {ok: false, reason: 'dialog-not-found'};
+
+// 2) 向上扩展到弹窗容器：候选选项数量一旦变多，说明已经越出弹窗范围（避免把页面上的「我的积分」当成选项）
+const preferKw = (pref === 'lottery') ? ['抽奖券', '抽奖'] : ['积分'];
+const fallbackKw = (pref === 'lottery') ? ['积分'] : ['抽奖券', '抽奖'];
+const allKw = preferKw.concat(fallbackKw);
+
+const countCand = el => Array.from(el.querySelectorAll('*')).filter(e =>
+    e.children.length === 0 && visible(e) && allKw.some(k => norm(e.textContent).includes(k))
+).length;
+
+let root = anchor;
+let bestCount = 0;
+for (let i = 0; i < 6; i++) {
+    const p = root.parentElement;
+    if (!p) break;
+    const t = norm(p.textContent);
+    if (t.length > 400) break;
+    if (!markers.some(m => t.includes(m))) break;
+    const c = countCand(p);
+    if (bestCount > 0 && c > bestCount) break;   // 候选变多 = 已经爬出弹窗
+    root = p;
+    bestCount = c;
+    const sig = ((p.className || '') + ' ' + (p.getAttribute('role') || '')).toLowerCase();
+    if (/dialog|modal|popup|drawer/.test(sig)) break;
+}
+
+// 3) 在弹窗内匹配奖励项文字（先用偏好项，找不到再退回另一个）
+let opt = null;
+for (const kws of [preferKw, fallbackKw]) {
+    let cand = null;
+    for (const e of Array.from(root.querySelectorAll('*'))) {
+        if (!visible(e)) continue;
+        if (e.children.length > 0) continue;
+        const t = norm(e.textContent);
+        if (!t || t.length > 30) continue;
+        if (kws.some(k => t.includes(k))) {
+            if (!cand || t.length < norm(cand.textContent).length) cand = e;
+        }
+    }
+    if (cand) { opt = cand; break; }
+}
+if (!opt) return {ok: false, reason: 'option-not-found'};
+
+// 4) 向上找到可点击的卡片（click 事件会冒泡到卡片上的 @click），再点击
+let card = opt;
+for (let i = 0; i < 6; i++) {
+    if (!card.parentElement || card.parentElement === root) break;
+    card = card.parentElement;
+    const r = card.getBoundingClientRect();
+    if (r.width > 200 && r.height > 50) break;
+}
+try { card.scrollIntoView({block: 'center'}); } catch (e) {}
+card.click();
+return {ok: true, text: norm(opt.textContent), cls: String(card.className || '')};
+"""
+
+REWARD_CONFIRM_JS = r"""
+const markers = arguments[0];
+const visible = e => !!(e.getClientRects().length);
+const norm = s => (s || '').replace(/\s+/g, '');
+
+// 只在「奖励弹窗」作用域内找确认按钮，避免误点页面上其他「领取」按钮
+const inDialog = e => {
+    let p = e;
+    for (let i = 0; i < 10; i++) {
+        p = p.parentElement;
+        if (!p) return false;
+        const t = norm(p.textContent);
+        if (t.length > 600) return false;
+        if (markers.some(m => t.includes(m))) return true;
+    }
+    return false;
+};
+
+const hit = Array.from(document.querySelectorAll('button,a,div,span')).filter(e =>
+    visible(e) && e.children.length === 0
+    && /^(确认|确定|立即领取|领取)$/.test(norm(e.textContent))
+    && inDialog(e)
+);
+if (!hit.length) return false;
+hit[hit.length - 1].click();
+return true;
+"""
+
+
+def is_reward_dialog_visible(driver):
+    """判断新版「每日签到 - 选择今日奖励」弹窗是否已出现"""
+    try:
+        return bool(driver.execute_script(REWARD_PROBE_JS, REWARD_DIALOG_MARKERS))
+    except Exception:
+        return False
+
+
+def select_daily_reward(driver, preference=None):
+    """在「选择今日奖励」弹窗中选择奖励。
+
+    preference: points(默认, 兑换积分) / lottery(抽奖券)，可用环境变量 REWARD_PREF 指定
+    """
+    if preference is None:
+        preference = os.getenv("REWARD_PREF", "points").strip().lower() or "points"
+    try:
+        ret = driver.execute_script(REWARD_CLICK_JS, preference, REWARD_DIALOG_MARKERS)
+    except Exception as e:
+        logger.warning(f"选择奖励时脚本执行异常: {e}")
+        return False
+
+    if isinstance(ret, dict) and ret.get("ok"):
+        logger.info(f"已选择奖励: [{ret.get('text')}]（偏好: {preference}）")
+        return True
+
+    reason = ret.get("reason") if isinstance(ret, dict) else str(ret)
+    logger.warning(f"奖励选项定位失败: {reason}")
+    return False
+
+
+def confirm_reward_dialog(driver):
+    """部分版本选完奖励后还需要点一次确认按钮"""
+    try:
+        if driver.execute_script(REWARD_CONFIRM_JS, REWARD_DIALOG_MARKERS):
+            logger.info("已点击奖励弹窗的确认按钮")
+            time.sleep(0.5)
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def wait_captcha_or_modal(driver, timeout):
     modules = import_selenium_modules()
-    WebDriverWait = modules['WebDriverWait']
-    EC = modules['EC']
     By = modules['By']
-    TimeoutException = modules['TimeoutException']
 
     def find_visible_tcaptcha_iframe():
         try:
@@ -321,17 +482,38 @@ def wait_captcha_or_modal(driver, timeout):
                 continue
         return None
 
-    end_time = time.time() + min(timeout, 8)
+    end_time = time.time() + min(timeout, 20)
+    reward_handled = False
+
     while time.time() < end_time:
-        if dismiss_modal_confirm(driver, timeout):
-            return "modal"
+        # 1) 验证码优先级最高：出现就直接返回
         try:
-            iframe = find_visible_tcaptcha_iframe()
-            if iframe:
+            if find_visible_tcaptcha_iframe():
                 return "captcha"
         except Exception:
             pass
+
+        # 2) 新版签到流程：先选奖励，才会弹验证码
+        if not reward_handled and is_reward_dialog_visible(driver):
+            if select_daily_reward(driver):
+                reward_handled = True
+                logger.info("奖励已选择，等待验证码弹出")
+                time.sleep(1)
+                try:
+                    if not find_visible_tcaptcha_iframe():
+                        confirm_reward_dialog(driver)
+                except Exception:
+                    pass
+                continue
+            # 定位不到选项也要跳出，避免在弹窗里死循环重复点击
+            reward_handled = True
+
+        # 3) 只有确认当前没有奖励弹窗时，才去点通用「确认」，避免误关弹窗
+        if not reward_handled and dismiss_modal_confirm(driver, timeout):
+            return "modal"
+
         time.sleep(0.3)
+
     return "none"
 
 def save_cookies(driver, account_id):
@@ -492,6 +674,124 @@ def get_url_from_style(style):
     import re
     return re.search(r'url\(["\']?(.*?)["\']?\)', style).group(1)
 
+EARN_BUTTON_XPATHS = [
+    '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[2]/div/div/div/div[1]/div/div[1]/div/div[1]/div/span[2]/a',
+    "//a[contains(normalize-space(.), '领取奖励')]",
+    "//button[contains(normalize-space(.), '领取奖励')]",
+    "//a[contains(normalize-space(.), '已签到') or contains(normalize-space(.), '明日再来')]",
+]
+
+POINTS_XPATHS = [
+    '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[1]/div[1]/div/p/div/h3',
+]
+
+
+def find_earn_button(driver):
+    """定位签到按钮：优先按文案定位（抗页面结构变化），最后用原有绝对 XPath 兜底"""
+    modules = import_selenium_modules()
+    By = modules['By']
+
+    for kw in ("领取奖励", "立即签到", "已签到", "明日再来"):
+        try:
+            cands = driver.find_elements(
+                By.XPATH,
+                f"//*[self::a or self::button or self::span][contains(normalize-space(.), '{kw}')]")
+        except Exception:
+            continue
+        best, best_len = None, 10 ** 6
+        for el in cands:
+            try:
+                if not el.is_displayed():
+                    continue
+                t = (el.text or "").strip()
+                if not t or len(t) > 20:
+                    continue
+                if len(t) < best_len:
+                    best, best_len = el, len(t)
+            except Exception:
+                continue
+        if best is not None:
+            return best
+
+    for xp in EARN_BUTTON_XPATHS:
+        try:
+            el = driver.find_element(By.XPATH, xp)
+            if el.is_displayed():
+                return el
+        except Exception:
+            continue
+    return None
+
+
+def read_points(driver):
+    """读取当前积分，读不到返回 None（不再让签到流程因为取积分失败而整体失败）"""
+    modules = import_selenium_modules()
+    By = modules['By']
+    for xp in POINTS_XPATHS:
+        try:
+            raw = driver.find_element(By.XPATH, xp).get_attribute("textContent") or ""
+            nums = re.findall(r'\d+', raw)
+            if nums:
+                return int(''.join(nums))
+        except Exception:
+            continue
+    return None
+
+
+def verify_signin_result(driver, points_before=None, timeout=12):
+    """校验签到是否真的成功，避免「验证码没弹出来也报成功」的假成功
+
+    返回 (是否成功, 依据说明)
+    """
+    modules = import_selenium_modules()
+    By = modules['By']
+
+    end_time = time.time() + timeout
+    while time.time() < end_time:
+        # 1) 按钮文案变化（领取奖励 -> 已签到/明日再来）
+        try:
+            btn = find_earn_button(driver)
+            if btn is not None:
+                txt = (btn.text or "").strip()
+                if any(k in txt for k in ("已签到", "明日再来", "已领取")):
+                    return True, f"按钮文案变为[{txt}]"
+        except Exception:
+            pass
+
+        # 2) 页面出现成功提示
+        try:
+            body_text = driver.find_element(By.TAG_NAME, "body").text or ""
+            for kw in ("签到成功", "领取成功"):
+                if kw in body_text:
+                    return True, f"页面出现[{kw}]"
+        except Exception:
+            pass
+
+        # 3) 积分增加
+        points_now = read_points(driver)
+        if points_before is not None and points_now is not None and points_now > points_before:
+            return True, f"积分 {points_before} -> {points_now}"
+
+        time.sleep(1)
+
+    return False, "未检测到签到成功标志（可能未选到奖励或验证码未通过）"
+
+
+def dump_debug_artifacts(driver, tag="checkin"):
+    """DEBUG=true 时保存截图和页面源码，便于定位新版 DOM"""
+    try:
+        os.makedirs("temp", exist_ok=True)
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        png = os.path.join("temp", f"debug-{tag}-{ts}.png")
+        html = os.path.join("temp", f"debug-{tag}-{ts}.html")
+        driver.save_screenshot(png)
+        with open(html, "w", encoding="utf-8") as f:
+            f.write(driver.page_source)
+        logger.info(f"调试文件已保存: {png} / {html}")
+    except Exception as e:
+        logger.debug(f"保存调试文件失败: {e}")
+
+
 def run_checkin(account_user=None, account_pwd=None):
     modules = import_selenium_modules()
     webdriver = modules['webdriver']
@@ -588,33 +888,72 @@ def run_checkin(account_user=None, account_pwd=None):
         time.sleep(1)
         dismiss_modal_confirm(driver, timeout)
         dismiss_modal_confirm(driver, timeout)
-        
-        earn = driver.find_element(By.XPATH,
-                                   '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[2]/div/div/div/div[1]/div/div[1]/div/div[1]/div/span[2]/a')
-        btn_text = earn.text.strip()
+
+        points_before = read_points(driver)
+
+        earn = find_earn_button(driver)
+        if earn is None:
+            logger_adapter.error("未找到签到按钮，页面结构可能已变化")
+            if debug:
+                dump_debug_artifacts(driver, "no-earn-button")
+            return {
+                'status': False, 'msg': '未找到签到按钮', 'points': 0,
+                'username': masked_user,
+                'retries': retry_stats['count']
+            }
+
+        btn_text = (earn.text or "").strip()
         logger_adapter.info(f"签到按钮文字: [{btn_text}]")
-        
-        if btn_text == "领取奖励":
-            logger_adapter.info("点击领取奖励")
-            earn.click()
+
+        # 兼容「领取奖励 / 签到」等多种文案，排除「已签到」这类已完成状态
+        claimable = ("领取" in btn_text) or ("签到" in btn_text and "已" not in btn_text)
+
+        if claimable:
+            logger_adapter.info("点击签到/领取奖励")
+            try:
+                driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", earn)
+                time.sleep(0.3)
+                earn.click()
+            except Exception:
+                driver.execute_script("arguments[0].click();", earn)
+
+            # 关键：新版会先弹「选择今日奖励」，选完才出验证码
             state = wait_captcha_or_modal(driver, timeout)
+            logger_adapter.info(f"签到后页面状态: {state}")
+
             if state == "captcha":
                 logger_adapter.info("处理验证码")
                 try:
-                    captcha_iframe = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, "iframe[id^='tcaptcha_iframe']")))
+                    captcha_iframe = wait.until(
+                        EC.visibility_of_element_located((By.CSS_SELECTOR, "iframe[id^='tcaptcha_iframe']")))
                     driver.switch_to.frame(captcha_iframe)
                     process_captcha(driver, wait)
                 finally:
                     driver.switch_to.default_content()
                 driver.implicitly_wait(5)
-            else:
-                logger_adapter.info("未触发验证码")
+            elif state == "none":
+                logger_adapter.warning("点击后既没有奖励弹窗也没有验证码，请检查 REWARD_PREF 或页面结构")
+
+            time.sleep(3)
+            if debug:
+                dump_debug_artifacts(driver, "after-checkin")
+
+            ok, evidence = verify_signin_result(driver, points_before, timeout=12)
+            if not ok:
+                logger_adapter.error(f"签到结果校验失败: {evidence}")
+                return {
+                    'status': False, 'msg': f'签到未生效: {evidence}', 'points': 0,
+                    'username': masked_user,
+                    'retries': retry_stats['count']
+                }
+            logger_adapter.info(f"签到结果校验通过: {evidence}")
         else:
             logger_adapter.info(f"今日已签到（按钮显示: {btn_text}）")
 
-        points_raw = driver.find_element(By.XPATH,
-                                         '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[1]/div[1]/div/p/div/h3').get_attribute("textContent")
-        current_points = int(''.join(re.findall(r'\d+', points_raw)))
+        current_points = read_points(driver)
+        if current_points is None:
+            logger_adapter.warning("未能读取积分，按 0 处理")
+            current_points = 0
         logger_adapter.info(f"当前剩余积分: {current_points} | 约为 {current_points / 2000:.2f} 元")
         logger_adapter.info("签到任务执行成功！")
         return {
