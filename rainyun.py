@@ -497,6 +497,188 @@ def select_daily_reward(driver, preference=None):
     return "not-found"
 
 
+# ---------------- 雨云新版「人机验证」（Cap，cap.js 定制版） ----------------
+# 选完奖励后不再弹腾讯图形验证码，而是弹出 div.modal.cap-captcha-dialog，
+# 里面是 <cap-widget> 自定义元素，真正的 UI 在它的 Shadow DOM 里：
+#   .captcha > .captcha-trigger[role=button] > .checkbox + .label.active
+# 点一下 .captcha-trigger 后，组件用 wasm + Web Worker 本地算工作量证明，
+# 算完自己回填 token 并重新提交任务，不需要（也无法）用图像识别处理。
+CAP_STATE_JS = r"""
+const dlg = document.querySelector('.cap-captcha-dialog');
+const w = document.querySelector('cap-widget');
+if (!dlg && !w) return {present: false};
+let state = null, disabled = null, label = '', shadow = false;
+if (w && w.shadowRoot) {
+    shadow = true;
+    const root = w.shadowRoot;
+    const cap = root.querySelector('.captcha');
+    const trig = root.querySelector('.captcha-trigger');
+    state = cap ? cap.getAttribute('data-state') : null;
+    disabled = trig ? trig.hasAttribute('disabled') : null;
+    const lb = root.querySelector('.label.active') || root.querySelector('.label');
+    label = lb ? (lb.textContent || '').trim() : '';
+}
+const visible = dlg ? dlg.getClientRects().length > 0 : (w ? w.getClientRects().length > 0 : false);
+return {present: true, visible: visible, shadow: shadow,
+        state: state, disabled: disabled, label: label};
+"""
+
+CAP_CLICK_JS = r"""
+const w = document.querySelector('cap-widget');
+if (!w) return 'no-widget';
+if (!w.shadowRoot) return 'no-shadow';
+const trig = w.shadowRoot.querySelector('.captcha-trigger');
+if (!trig) return 'no-trigger';
+if (trig.hasAttribute('disabled')) return 'disabled';
+trig.click();
+return 'clicked';
+"""
+
+# 记录 /user/reward/tasks 的请求与响应，失败时能直接看到服务端为什么拒绝
+TASK_LOG_JS = r"""
+if (!window.__taskLogInstalled) {
+    window.__taskLogInstalled = true;
+    window.__taskLog = [];
+    const origOpen = XMLHttpRequest.prototype.open;
+    const origSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function (m, u) {
+        this.__url = String(u || '');
+        return origOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function (body) {
+        try {
+            this.addEventListener('load', () => {
+                try {
+                    if ((this.__url || '').indexOf('/user/reward/tasks') === -1) return;
+                    let resp = '';
+                    try { resp = String(this.responseText || ''); } catch (e) {}
+                    window.__taskLog.push({
+                        status: this.status,
+                        req: String(body === undefined ? '' : body).slice(0, 200),
+                        resp: resp.slice(0, 400)
+                    });
+                    if (window.__taskLog.length > 6) window.__taskLog.shift();
+                } catch (e) {}
+            });
+        } catch (e) {}
+        return origSend.apply(this, arguments);
+    };
+}
+"""
+
+
+def install_task_logger(driver):
+    try:
+        driver.execute_script(TASK_LOG_JS)
+        return True
+    except Exception:
+        return False
+
+
+def dump_task_log(driver):
+    """打印最近几次任务提交的请求/响应，用于定位服务端拒绝原因"""
+    try:
+        logs = driver.execute_script("return window.__taskLog || [];")
+    except Exception:
+        return
+    if not logs:
+        logger.warning("未捕获到 /user/reward/tasks 请求（可能还没提交）")
+        return
+    for i, item in enumerate(logs, 1):
+        logger.info(f"任务提交 #{i}: status={item.get('status')} resp={item.get('resp')}")
+
+
+def get_cap_state(driver):
+    try:
+        st = driver.execute_script(CAP_STATE_JS)
+        return st if isinstance(st, dict) else {"present": False}
+    except Exception:
+        return {"present": False}
+
+
+def handle_cap_captcha(driver, timeout=120):
+    """点「点击验证」并等它算完，返回 done / closed / failed / timeout
+
+    Cap 是本地算力验证，点完不需要任何输入，等它自己把 token 交回去即可。
+    """
+    modules = import_selenium_modules()
+    By = modules['By']
+    ActionChains = modules['ActionChains']
+
+    end_time = time.time() + timeout
+    clicks = 0
+    last_note = None
+
+    while time.time() < end_time:
+        st = get_cap_state(driver)
+
+        if not st.get("present"):
+            if clicks:
+                logger.info("人机验证弹窗已关闭，等待任务提交结果")
+                return "closed"
+            time.sleep(0.3)
+            continue
+
+        if not st.get("visible"):
+            if clicks:
+                logger.info("人机验证弹窗正在关闭")
+                return "closed"
+            time.sleep(0.3)
+            continue
+
+        state = st.get("state")
+        note = f"{state}/{'disabled' if st.get('disabled') else 'ready'}/{st.get('label')}"
+        if note != last_note:
+            logger.info(f"人机验证状态: {note}")
+            last_note = note
+
+        if state == "done":
+            logger.info("人机验证已通过，等待页面提交任务")
+            return "done"
+
+        # 正在算工作量证明：等它算完，别再点，重复点击会打断求解
+        if state == "verifying":
+            time.sleep(0.5)
+            continue
+
+        if state in ("error", "invalid") or "出错" in (st.get("label") or ""):
+            logger.warning(f"人机验证报错: [{st.get('label')}]，重新点击")
+
+        if st.get("disabled"):
+            time.sleep(0.3)
+            continue
+
+        if clicks >= 4:
+            logger.error("人机验证多次点击仍无进展")
+            return "failed"
+
+        # 先制造一点鼠标轨迹：组件会采集 mousemove 做行为校验
+        if clicks == 0:
+            try:
+                widget = driver.find_element(By.CSS_SELECTOR, "cap-widget")
+                for dx, dy in ((-30, -10), (-10, 4), (12, -6)):
+                    ActionChains(driver).move_to_element_with_offset(widget, dx, dy).perform()
+                    time.sleep(0.18)
+            except Exception:
+                pass
+
+        clicked = driver.execute_script(CAP_CLICK_JS)
+        if clicked in ("no-shadow", "no-trigger"):
+            # Shadow DOM 读不到时，退化为在组件中心做一次真实鼠标点击
+            try:
+                widget = driver.find_element(By.CSS_SELECTOR, "cap-widget")
+                ActionChains(driver).move_to_element(widget).click().perform()
+                clicked = "native-center"
+            except Exception as e:
+                logger.warning(f"原生点击人机验证失败: {e}")
+        clicks += 1
+        logger.info(f"已点击人机验证（{clicked}），等待本地计算…")
+        time.sleep(2)
+
+    logger.error("人机验证超时，未拿到验证结果")
+    return "timeout"
+
+
 def wait_captcha_or_modal(driver, timeout):
     modules = import_selenium_modules()
     By = modules['By']
@@ -517,10 +699,16 @@ def wait_captcha_or_modal(driver, timeout):
     end_time = time.time() + min(timeout, 25)
     last_note = None
     click_tries = 0
+    disabled_hits = 0
     max_clicks = 4
     state = "none"
 
     while time.time() < end_time:
+        # 0) 新版「人机验证」（Cap）优先：它盖在奖励弹窗之上，必须先处理
+        cap = get_cap_state(driver)
+        if cap.get("present") and cap.get("visible"):
+            return "cap"
+
         if find_visible_tcaptcha_iframe():
             return "captcha"
 
@@ -553,11 +741,16 @@ def wait_captcha_or_modal(driver, timeout):
             click_tries += 1
             result = select_daily_reward(driver)
             if result == "disabled":
-                logger.info("奖励按钮暂不可点（页面仍在加载），稍后重试")
+                disabled_hits += 1
+                if disabled_hits in (1, 5, 10):
+                    logger.info(f"奖励按钮暂不可点（页面仍在加载或任务未开放），第 {disabled_hits} 次等待")
                 click_tries -= 1
                 time.sleep(1.2)
                 continue
             time.sleep(1.5)
+            cap = get_cap_state(driver)
+            if cap.get("present") and cap.get("visible"):
+                return "cap"
             if find_visible_tcaptcha_iframe():
                 return "captcha"
             continue
@@ -842,12 +1035,21 @@ def verify_signin_result(driver, points_before=None, timeout=12):
             if "已签到" in title or "已领取" in status:
                 return True, f"卡片状态[{title} / {status}]"
 
-        # 2) 按钮文案变化（领取奖励 -> 已签到/明日再来/已完成）
+        # 2) 签到卡片头部徽标变「已完成」，或按钮文案变化
+        try:
+            entry = find_daily_checkin_entry(driver)
+            if entry is not None:
+                t = "".join((entry.text or "").split())
+                if "已完成" in t:
+                    return True, f"签到卡片显示[{t}]"
+        except Exception:
+            pass
+
         try:
             btn = find_earn_button(driver)
             if btn is not None:
                 txt = (btn.text or "").strip()
-                if any(k in txt for k in ("已签到", "明日再来", "已领取", "已完成")):
+                if any(k in txt for k in ("已签到", "明日再来", "已领取")):
                     return True, f"按钮文案变为[{txt}]"
         except Exception:
             pass
@@ -855,7 +1057,7 @@ def verify_signin_result(driver, points_before=None, timeout=12):
         # 3) 页面出现成功提示
         try:
             body_text = driver.find_element(By.TAG_NAME, "body").text or ""
-            for kw in ("签到成功", "领取成功", "已领取"):
+            for kw in ("签到成功", "领取成功"):
                 if kw in body_text:
                     return True, f"页面出现[{kw}]"
         except Exception:
@@ -948,13 +1150,32 @@ def run_checkin(account_user=None, account_pwd=None):
                     'retries': retry_stats['count']
                 }
             
-            try:
-                login_captcha = wait.until(EC.visibility_of_element_located((By.ID, 'tcaptcha_iframe_dy')))
-                logger_adapter.warning("触发验证码！")
-                driver.switch_to.frame("tcaptcha_iframe_dy")
-                process_captcha(driver, wait)
-            except TimeoutException:
-                logger_adapter.info("未触发验证码")
+            # 登录可能触发腾讯图形验证码，也可能触发新版 Cap 人机验证
+            cap_handled = False
+            probe_end = time.time() + 8
+            while time.time() < probe_end:
+                st = get_cap_state(driver)
+                if st.get("present") and st.get("visible"):
+                    logger_adapter.warning("触发人机验证（Cap）")
+                    cap_result = handle_cap_captcha(driver, timeout=150)
+                    logger_adapter.info(f"人机验证处理结果: {cap_result}")
+                    cap_handled = True
+                    break
+                try:
+                    if driver.find_elements(By.ID, 'tcaptcha_iframe_dy'):
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.4)
+
+            if not cap_handled:
+                try:
+                    wait.until(EC.visibility_of_element_located((By.ID, 'tcaptcha_iframe_dy')))
+                    logger_adapter.warning("触发图形验证码！")
+                    driver.switch_to.frame("tcaptcha_iframe_dy")
+                    process_captcha(driver, wait)
+                except TimeoutException:
+                    logger_adapter.info("未触发验证码")
             
             time.sleep(5)
             driver.switch_to.default_content()
@@ -984,6 +1205,9 @@ def run_checkin(account_user=None, account_pwd=None):
         dismiss_modal_confirm(driver, timeout)
 
         points_before = read_points(driver)
+
+        # 记录任务提交的请求/响应，失败时能直接看到服务端返回什么
+        install_task_logger(driver)
 
         # 新版签到入口：任务卡片头部按钮，点开才是「选择今日奖励」弹窗
         # （任务列表里那个「领取奖励」badge 走的是旧 doneTask 逻辑，不带 reward 参数，点了不会出选择框）
@@ -1032,7 +1256,12 @@ def run_checkin(account_user=None, account_pwd=None):
 
         logger_adapter.info(f"签到后页面状态: {state}")
 
-        if state == "captcha":
+        if state == "cap":
+            logger_adapter.info("检测到「人机验证」（Cap），点击验证等待本地计算")
+            cap_result = handle_cap_captcha(driver, timeout=150)
+            logger_adapter.info(f"人机验证处理结果: {cap_result}")
+            time.sleep(2)
+        elif state == "captcha":
             logger_adapter.info("处理验证码")
             try:
                 captcha_iframe = wait.until(
@@ -1054,9 +1283,11 @@ def run_checkin(account_user=None, account_pwd=None):
         if state == "done":
             ok, evidence = True, "卡片显示今日已签到"
         else:
-            ok, evidence = verify_signin_result(driver, points_before, timeout=12)
+            ok, evidence = verify_signin_result(
+                driver, points_before, timeout=25 if state == "cap" else 12)
         if not ok:
             logger_adapter.error(f"签到结果校验失败: {evidence}")
+            dump_task_log(driver)
             return {
                 'status': False, 'msg': f'签到未生效: {evidence}', 'points': 0,
                 'username': masked_user,
@@ -1287,7 +1518,7 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
     logger = logging.getLogger(__name__)
 
-    ver = "2.6 (ICR + Cookie)"
+    ver = "2.7 (Cap 人机验证)"
     logger.info("------------------------------------------------------------------")
     logger.info(f"雨云自动签到工作流 v{ver}")
     logger.info("------------------------------------------------------------------")
