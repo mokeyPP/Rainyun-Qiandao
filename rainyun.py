@@ -235,15 +235,30 @@ def init_selenium(account_id: str, proxy: str = None):
     ops.add_argument("--disable-dev-shm-usage")
     ops.add_argument("--disable-extensions")
     ops.add_argument("--disable-plugins")
-    
+
+    # Cap 的行为采集会检查 navigator.webdriver 与原生函数是否被改写。
+    # 用 Chrome 自带开关把「自动化」标记原生关掉，比用 JS 改写 navigator 安全得多。
+    ops.add_argument("--disable-blink-features=AutomationControlled")
+    try:
+        ops.add_experimental_option("excludeSwitches", ["enable-automation"])
+        ops.add_experimental_option("useAutomationExtension", False)
+    except Exception:
+        pass
+
     if proxy:
         ops.add_argument(f"--proxy-server=http://{proxy}")
         logger.info(f"浏览器已配置代理: {proxy}")
-    
-    user_agent = get_random_user_agent(account_id)
-    ops.add_argument(f"--user-agent={user_agent}")
-    logger.info(f"使用 User-Agent: {user_agent[:50]}...")
-    
+
+    ua_mode = os.getenv("UA_MODE", "native").strip().lower()
+    fixed_ua = None
+    if ua_mode == "random":
+        # 旧行为：按账号种子随机挑一个 Windows UA
+        fixed_ua = get_random_user_agent(account_id)
+        ops.add_argument(f"--user-agent={fixed_ua}")
+        logger.info(f"使用 User-Agent(随机): {fixed_ua[:50]}...")
+    else:
+        logger.info("User-Agent 采用浏览器真实值（仅去掉 Headless 标记）")
+
     if debug:
         ops.add_experimental_option("detach", True)
     
@@ -265,6 +280,219 @@ def init_selenium(account_id: str, proxy: str = None):
     else:
         service = Service()
         return webdriver.Chrome(service=service, options=ops)
+
+UA_META_JS = r"""
+const done = arguments[arguments.length - 1];
+const out = {ua: navigator.userAgent, meta: null};
+const d = navigator.userAgentData;
+if (!d || typeof d.getHighEntropyValues !== 'function') { done(out); }
+else {
+    d.getHighEntropyValues(['architecture', 'bitness', 'model', 'platformVersion',
+                            'uaFullVersion', 'fullVersionList', 'wow64'])
+        .then(h => {
+            out.meta = {
+                brands: d.brands ? d.brands.map(b => ({brand: b.brand, version: b.version})) : [],
+                fullVersionList: h.fullVersionList || [],
+                fullVersion: h.uaFullVersion || '',
+                platform: d.platform || '',
+                platformVersion: h.platformVersion || '',
+                architecture: h.architecture || '',
+                model: h.model || '',
+                mobile: !!d.mobile,
+                bitness: h.bitness || '',
+                wow64: !!h.wow64
+            };
+            done(out);
+        })
+        .catch(() => done(out));
+}
+"""
+
+
+def apply_real_user_agent(driver):
+    """把 UA 里的 HeadlessChrome 去掉，其余（含 UA-CH 高熵值）保持真实。
+
+    直接用 --user-agent 写一个 Windows UA 会造成
+    「UA 说 Windows，navigator.platform 却是 Linux x86_64」这种矛盾；
+    只改 UA 字符串又会留下「brands 为空」的另一处矛盾，
+    所以这里把真实的高熵值一起带上，只替换产品名。
+    """
+    if os.getenv("UA_MODE", "native").strip().lower() == "random":
+        return None
+    try:
+        driver.set_script_timeout(8)
+        info = driver.execute_async_script(UA_META_JS)
+    except Exception:
+        info = None
+    finally:
+        try:
+            driver.set_script_timeout(30)
+        except Exception:
+            pass
+
+    if not isinstance(info, dict):
+        return None
+    ua = info.get("ua") or ""
+    meta = info.get("meta")
+    if "HeadlessChrome" not in ua:
+        logger.info(f"使用 User-Agent: {ua[:60]}...")
+        return ua
+
+    ua = ua.replace("HeadlessChrome", "Chrome")
+    payload = {"userAgent": ua}
+    if isinstance(meta, dict) and meta.get("brands"):
+        payload["userAgentMetadata"] = meta
+    try:
+        driver.execute_cdp_cmd("Network.setUserAgentOverride", payload)
+        logger.info(f"使用 User-Agent: {ua[:60]}...")
+    except Exception as e:
+        logger.warning(f"设置 UA 失败: {str(e)[:80]}")
+        return None
+    return ua
+
+
+# 监听 cap-widget 抛出的 error / solve 事件。
+# 关键：被判定为自动化时组件会派发 error（detail: {isCap, code, message}）并且**不签发 token**，
+# 此时页面根本不会发 POST，外部只能看到「弹窗关了但没签到成功」。这里把原因抓下来。
+CAP_WATCH_JS = r"""
+if (!window.__capWatch) {
+    window.__capWatch = {errors: [], solves: 0, token: ''};
+    const pushErr = d => {
+        window.__capWatch.errors.push({code: d.code, message: d.message});
+        if (window.__capWatch.errors.length > 5) window.__capWatch.errors.shift();
+    };
+    // error 事件是 bubbles + composed，捕获阶段挂在 document 上最稳
+    document.addEventListener('error', e => {
+        const d = e && e.detail;
+        if (d && d.isCap) pushErr(d);
+    }, true);
+    document.addEventListener('solve', e => {
+        const d = e && e.detail;
+        if (d) {
+            window.__capWatch.solves += 1;
+            if (d.token) window.__capWatch.token = d.token;
+        }
+    }, true);
+}
+const w0 = document.querySelector('cap-widget');
+if (w0 && w0.token) window.__capWatch.token = w0.token;
+return window.__capWatch;
+"""
+
+# 把页面自己的 axios 实例挂上日志，看清提交（含被中断）到底发生了什么
+AXIOS_WATCH_JS = r"""
+const app = document.querySelector('#app') && document.querySelector('#app').__vue_app__;
+const http = app && app.config && app.config.globalProperties && app.config.globalProperties.$http;
+if (!http || http.__watchInstalled) return false;
+http.__watchInstalled = true;
+window.__reqLog = window.__reqLog || [];
+const push = o => {
+    window.__reqLog.push(o);
+    if (window.__reqLog.length > 12) window.__reqLog.shift();
+};
+http.interceptors.request.use(cfg => {
+    push({ph: 'req', m: cfg.method, u: cfg.url, d: String(cfg.data || '').slice(0, 260)});
+    return cfg;
+});
+http.interceptors.response.use(r => {
+    let b = '';
+    try { b = JSON.stringify(r.data); } catch (e) { b = String(r.data); }
+    push({ph: 'res', m: r.config && r.config.method, u: r.config && r.config.url,
+          s: r.status, d: b.slice(0, 260)});
+    return r;
+}, e => {
+    let b = '';
+    try { b = JSON.stringify((e.response && e.response.data) || e.message); }
+    catch (x) { b = String(e); }
+    push({ph: 'err', m: e.config && e.config.method, u: e.config && e.config.url,
+          s: e.response && e.response.status, d: b.slice(0, 260), msg: String(e.message || e)});
+    return Promise.reject(e);
+});
+return true;
+"""
+
+# 用页面自己的 axios 补交任务（带上 cap_token，走同样的 CSRF / RYS 拦截器）
+SUBMIT_TASK_JS = r"""
+const done = arguments[arguments.length - 1];
+const token = arguments[0];
+const reward = arguments[1];
+let http = null;
+try {
+    const app = document.querySelector('#app') && document.querySelector('#app').__vue_app__;
+    http = app && app.config && app.config.globalProperties && app.config.globalProperties.$http;
+} catch (e) {}
+if (!http) { done({ok: false, error: 'no-http'}); return; }
+http.post('/user/reward/tasks', {task_name: '每日签到', reward: reward, cap_token: token})
+    .then(r => {
+        let b = '';
+        try { b = JSON.stringify(r.data); } catch (e) { b = String(r.data); }
+        done({ok: true, status: r.status, body: b.slice(0, 260)});
+    })
+    .catch(e => {
+        let b = '';
+        try { b = JSON.stringify((e.response && e.response.data) || e.message); }
+        catch (x) { b = String(e); }
+        done({ok: false, status: (e.response && e.response.status) || 0, body: b.slice(0, 260)});
+    });
+"""
+
+
+def reward_pref():
+    """当前偏好对应的奖励 id（站点用的是 point / ticket）"""
+    pref = os.getenv("REWARD_PREF", "points").strip().lower() or "points"
+    return "ticket" if pref == "lottery" else "point"
+
+
+def read_cap_watch(driver):
+    try:
+        st = driver.execute_script(CAP_WATCH_JS)
+        return st if isinstance(st, dict) else {}
+    except Exception:
+        return {}
+
+
+def install_axios_watch(driver):
+    try:
+        return bool(driver.execute_script(AXIOS_WATCH_JS))
+    except Exception:
+        return False
+
+
+def dump_axios_log(driver):
+    try:
+        logs = driver.execute_script("return window.__reqLog || [];")
+    except Exception:
+        return
+    if not logs:
+        logger.info("页面请求日志为空（拦截器可能在提交之后才装上）")
+        return
+    for i, it in enumerate(logs, 1):
+        logger.info(
+            f"请求日志 #{i}: {it.get('ph')} {str(it.get('m', '')).upper()} {it.get('u')} "
+            f"status={it.get('s')} {it.get('d')}"
+            + (f" err={it.get('msg')}" if it.get('msg') else ""))
+
+
+def submit_task_with_token(driver, token, reward=None, timeout=20):
+    """cap 通过了但页面没自己提交时，用页面 axios 补交一次"""
+    if not token:
+        return False, "无 cap_token"
+    driver.set_script_timeout(timeout)
+    try:
+        res = driver.execute_async_script(SUBMIT_TASK_JS, token, reward or reward_pref())
+    except Exception as e:
+        return False, f"补交异常: {str(e)[:100]}"
+    finally:
+        try:
+            driver.set_script_timeout(30)
+        except Exception:
+            pass
+    if isinstance(res, dict):
+        if res.get("ok"):
+            return True, f"status={res.get('status')} {res.get('body')}"
+        return False, f"status={res.get('status')} {res.get('body') or res.get('error')}"
+    return False, "补交无返回"
+
 
 def dismiss_modal_confirm(driver, timeout):
     modules = import_selenium_modules()
@@ -523,22 +751,16 @@ return {present: true, visible: visible, shadow: shadow,
         state: state, disabled: disabled, label: label};
 """
 
-CAP_CLICK_JS = r"""
-const w = document.querySelector('cap-widget');
-if (!w) return 'no-widget';
-if (!w.shadowRoot) return 'no-shadow';
-const trig = w.shadowRoot.querySelector('.captcha-trigger');
-if (!trig) return 'no-trigger';
-if (trig.hasAttribute('disabled')) return 'disabled';
-trig.click();
-return 'clicked';
-"""
-
-# 记录 /user/reward/tasks 的请求与响应，失败时能直接看到服务端为什么拒绝
 TASK_LOG_JS = r"""
 if (!window.__taskLogInstalled) {
     window.__taskLogInstalled = true;
     window.__taskLog = [];
+    const isTask = u => String(u || '').indexOf('/user/reward/tasks') !== -1;
+    const push = item => {
+        window.__taskLog.push(item);
+        if (window.__taskLog.length > 6) window.__taskLog.shift();
+    };
+
     const origOpen = XMLHttpRequest.prototype.open;
     const origSend = XMLHttpRequest.prototype.send;
     XMLHttpRequest.prototype.open = function (m, u) {
@@ -549,20 +771,40 @@ if (!window.__taskLogInstalled) {
         try {
             this.addEventListener('load', () => {
                 try {
-                    if ((this.__url || '').indexOf('/user/reward/tasks') === -1) return;
+                    if (!isTask(this.__url)) return;
                     let resp = '';
                     try { resp = String(this.responseText || ''); } catch (e) {}
-                    window.__taskLog.push({
+                    push({
+                        via: 'xhr',
                         status: this.status,
                         req: String(body === undefined ? '' : body).slice(0, 200),
                         resp: resp.slice(0, 400)
                     });
-                    if (window.__taskLog.length > 6) window.__taskLog.shift();
                 } catch (e) {}
             });
         } catch (e) {}
         return origSend.apply(this, arguments);
     };
+
+    const origFetch = window.fetch;
+    if (typeof origFetch === 'function') {
+        window.fetch = function (input, init) {
+            const url = typeof input === 'string' ? input : ((input && input.url) || '');
+            const p = origFetch.apply(this, arguments);
+            if (isTask(url)) {
+                try {
+                    p.then(r => {
+                        r.clone().text().then(t => push({
+                            via: 'fetch', status: r.status,
+                            req: String((init && init.body) || '').slice(0, 200),
+                            resp: String(t || '').slice(0, 400)
+                        })).catch(() => {});
+                    }).catch(() => {});
+                } catch (e) {}
+            }
+            return p;
+        };
+    }
 }
 """
 
@@ -596,87 +838,170 @@ def get_cap_state(driver):
         return {"present": False}
 
 
-def handle_cap_captcha(driver, timeout=120):
-    """点「点击验证」并等它算完，返回 done / closed / failed / timeout
-
-    Cap 是本地算力验证，点完不需要任何输入，等它自己把 token 交回去即可。
-    """
+def find_cap_trigger(driver):
+    """把 cap-widget Shadow DOM 里的可点区域取出来（供真实鼠标点击用）"""
     modules = import_selenium_modules()
     By = modules['By']
+
+    widget = None
+    try:
+        els = driver.find_elements(By.CSS_SELECTOR, "cap-widget")
+    except Exception:
+        els = []
+    for el in els:
+        try:
+            if el.is_displayed():
+                widget = el
+                break
+        except Exception:
+            continue
+    if widget is None:
+        return None, None
+
+    trig = None
+    try:
+        root = widget.shadow_root
+        for sel in (".captcha-trigger", ".checkbox", ".captcha"):
+            try:
+                cand = root.find_element(By.CSS_SELECTOR, sel)
+            except Exception:
+                continue
+            if cand is not None:
+                trig = cand
+                break
+    except Exception:
+        trig = None
+    return widget, trig
+
+
+def click_cap_trusted(driver):
+    """用 WebDriver 原生鼠标事件点击（DOM 里 isTrusted=true）
+
+    Cap 的采集脚本会统计 pointerdown/pointerup 里 isTrusted 为 false 的次数，
+    element.click() 这种合成点击会被记一次「非真实操作」，很容易被判定成自动化。
+    """
+    modules = import_selenium_modules()
     ActionChains = modules['ActionChains']
 
-    end_time = time.time() + timeout
+    widget, trig = find_cap_trigger(driver)
+    target = trig if trig is not None else widget
+    if target is None:
+        return "no-widget"
+
+    try:
+        # 先来一段真实鼠标轨迹，再点，行为数据更自然
+        ActionChains(driver).move_to_element(widget).perform()
+        time.sleep(0.12)
+        ActionChains(driver).move_to_element_with_offset(widget, 6, 4).perform()
+        time.sleep(0.09)
+        ActionChains(driver).move_to_element(target).perform()
+        time.sleep(0.15)
+        ActionChains(driver).click(target).perform()
+        return "trusted-click"
+    except Exception as e:
+        logger.info(f"原生点击失败，退回坐标点击: {str(e)[:80]}")
+
+    # 兜底：按元素中心坐标点一次
+    try:
+        ActionChains(driver).move_to_element(target).click().perform()
+        return "trusted-center"
+    except Exception as e:
+        logger.warning(f"坐标点击也失败: {str(e)[:80]}")
+    return "failed"
+
+
+def handle_cap_captcha(driver, timeout=150):
+    """通过「人机验证」，返回 {result, token, error}
+
+    result: done（拿到 token）/ closed（弹窗已关）/ failed / absent / timeout
+    Cap 是本地算力验证：点一下后组件用 wasm + Worker 算工作量证明，
+    同时后台跑一段行为采集，都通过才向服务端换 token，页面再带 cap_token 提交任务。
+    """
+    watch = read_cap_watch(driver)
+
+    # 1) 等组件就绪：connectedCallback 完成后才会移除 disabled
+    ready_end = time.time() + 25
+    st = {"present": False}
+    while time.time() < ready_end:
+        st = get_cap_state(driver)
+        if st.get("present") and st.get("visible") and not st.get("disabled"):
+            break
+        time.sleep(0.3)
+
+    if not st.get("present"):
+        logger.warning("未出现人机验证弹窗")
+        return {"result": "absent", "token": "", "error": ""}
+
+    logger.info(f"人机验证组件就绪: state={st.get('state')} label=[{st.get('label')}]")
+
     clicks = 0
     last_note = None
+    end_time = time.time() + timeout
 
     while time.time() < end_time:
         st = get_cap_state(driver)
+        watch = read_cap_watch(driver)
 
-        if not st.get("present"):
-            if clicks:
-                logger.info("人机验证弹窗已关闭，等待任务提交结果")
-                return "closed"
-            time.sleep(0.3)
-            continue
+        # 组件明确报错：说明被判定成自动化，原因就在 errors 里
+        errs = (watch or {}).get("errors") or []
+        if errs:
+            last = errs[-1]
+            logger.error(f"人机验证被拒绝: code={last.get('code')} message=[{last.get('message')}]")
+            # 组件出错后会重置自己（#k()），只要还在就再试一次
+            if clicks >= 2:
+                return {"result": "failed", "token": "", "error": f"{last.get('code')}: {last.get('message')}"}
+            time.sleep(2)
+            state = "retry"
 
-        if not st.get("visible"):
+        if not st.get("present") or not st.get("visible"):
+            token = (watch or {}).get("token") or ""
+            if token:
+                logger.info(f"人机验证通过（token 长度 {len(token)}），等待页面提交任务")
+                return {"result": "done", "token": token, "error": ""}
             if clicks:
-                logger.info("人机验证弹窗正在关闭")
-                return "closed"
+                logger.warning("人机验证弹窗已关闭，但没有拿到 token")
+                return {"result": "closed", "token": "", "error": "弹窗关闭但无 token"}
             time.sleep(0.3)
             continue
 
         state = st.get("state")
+        token = (watch or {}).get("token") or ""
+        if token and state == "done":
+            logger.info(f"人机验证通过（token 长度 {len(token)}），等待页面提交任务")
+            return {"result": "done", "token": token, "error": ""}
+
         note = f"{state}/{'disabled' if st.get('disabled') else 'ready'}/{st.get('label')}"
         if note != last_note:
             logger.info(f"人机验证状态: {note}")
             last_note = note
 
-        if state == "done":
-            logger.info("人机验证已通过，等待页面提交任务")
-            return "done"
-
         # 正在算工作量证明：等它算完，别再点，重复点击会打断求解
-        if state == "verifying":
+        if state in ("verifying", "redeeming", "fetching"):
             time.sleep(0.5)
             continue
-
-        if state in ("error", "invalid") or "出错" in (st.get("label") or ""):
-            logger.warning(f"人机验证报错: [{st.get('label')}]，重新点击")
 
         if st.get("disabled"):
             time.sleep(0.3)
             continue
 
-        if clicks >= 4:
+        if clicks >= 3:
             logger.error("人机验证多次点击仍无进展")
-            return "failed"
+            return {"result": "failed", "token": token, "error": "多次点击无进展"}
 
-        # 先制造一点鼠标轨迹：组件会采集 mousemove 做行为校验
-        if clicks == 0:
-            try:
-                widget = driver.find_element(By.CSS_SELECTOR, "cap-widget")
-                for dx, dy in ((-30, -10), (-10, 4), (12, -6)):
-                    ActionChains(driver).move_to_element_with_offset(widget, dx, dy).perform()
-                    time.sleep(0.18)
-            except Exception:
-                pass
-
-        clicked = driver.execute_script(CAP_CLICK_JS)
-        if clicked in ("no-shadow", "no-trigger"):
-            # Shadow DOM 读不到时，退化为在组件中心做一次真实鼠标点击
-            try:
-                widget = driver.find_element(By.CSS_SELECTOR, "cap-widget")
-                ActionChains(driver).move_to_element(widget).click().perform()
-                clicked = "native-center"
-            except Exception as e:
-                logger.warning(f"原生点击人机验证失败: {e}")
+        clicked = click_cap_trusted(driver)
         clicks += 1
         logger.info(f"已点击人机验证（{clicked}），等待本地计算…")
         time.sleep(2)
+        watch = read_cap_watch(driver)
+        if (watch or {}).get("token"):
+            token = watch["token"]
+            logger.info(f"人机验证通过（token 长度 {len(token)}），等待页面提交任务")
+            return {"result": "done", "token": token, "error": ""}
 
-    logger.error("人机验证超时，未拿到验证结果")
-    return "timeout"
+    errs = (read_cap_watch(driver) or {}).get("errors") or []
+    err = f"{errs[-1].get('code')}: {errs[-1].get('message')}" if errs else ""
+    logger.error(f"人机验证超时，未拿到 token {('| ' + err) if err else ''}")
+    return {"result": "timeout", "token": (read_cap_watch(driver) or {}).get("token") or "", "error": err}
 
 
 def wait_captcha_or_modal(driver, timeout):
@@ -1115,14 +1440,30 @@ def run_checkin(account_user=None, account_pwd=None):
         
         logger_adapter.info("初始化 Selenium（账号专属配置）")
         driver = init_selenium(current_user)
-        
-        with open("stealth.min.js", mode="r") as f:
-            js = f.read()
-        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": js})
-        
-        fingerprint_js = generate_fingerprint_script(current_user)
-        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": fingerprint_js})
-        logger_adapter.info("已注入浏览器指纹脚本（账号专属指纹）")
+        apply_real_user_agent(driver)
+
+        # Cap 的行为采集会检查原生函数有没有被改写（Function.toString 里必须还是 [native code]）。
+        # 指纹脚本改的 toDataURL / getParameter / getChannelData 和 stealth 改的 navigator.*
+        # 都属于「篡改原生」，会直接被判成自动化并拒绝发 token，所以默认不再注入。
+        # 需要旧行为时设 STEALTH_MODE=classic（只 stealth）或 full（stealth + 指纹）。
+        stealth_mode = os.getenv("STEALTH_MODE", "off").strip().lower()
+        if stealth_mode in ("classic", "full"):
+            try:
+                with open("stealth.min.js", mode="r") as f:
+                    js = f.read()
+                driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": js})
+                logger_adapter.info("已注入 stealth.min.js")
+            except Exception as e:
+                logger_adapter.warning(f"注入 stealth.min.js 失败: {e}")
+        if stealth_mode == "full":
+            try:
+                fingerprint_js = generate_fingerprint_script(current_user)
+                driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": fingerprint_js})
+                logger_adapter.info("已注入浏览器指纹脚本（账号专属指纹）")
+            except Exception as e:
+                logger_adapter.warning(f"注入指纹脚本失败: {e}")
+        if stealth_mode == "off":
+            logger_adapter.info("未注入 stealth/指纹脚本（避免被 Cap 判为原生函数篡改）")
         
         wait = WebDriverWait(driver, timeout)
         
@@ -1157,8 +1498,10 @@ def run_checkin(account_user=None, account_pwd=None):
                 st = get_cap_state(driver)
                 if st.get("present") and st.get("visible"):
                     logger_adapter.warning("触发人机验证（Cap）")
-                    cap_result = handle_cap_captcha(driver, timeout=150)
-                    logger_adapter.info(f"人机验证处理结果: {cap_result}")
+                    cap_res = handle_cap_captcha(driver, timeout=150)
+                    logger_adapter.info(
+                        f"人机验证处理结果: {cap_res['result']}"
+                        + (f" | 错误: {cap_res['error']}" if cap_res.get("error") else ""))
                     cap_handled = True
                     break
                 try:
@@ -1208,11 +1551,26 @@ def run_checkin(account_user=None, account_pwd=None):
 
         # 记录任务提交的请求/响应，失败时能直接看到服务端返回什么
         install_task_logger(driver)
+        read_cap_watch(driver)          # 先把 Cap 的 error/solve 监听装好
+        for _ in range(10):             # axios 挂在 Vue 实例上，等它可用
+            if install_axios_watch(driver):
+                break
+            time.sleep(0.5)
 
         # 新版签到入口：任务卡片头部按钮，点开才是「选择今日奖励」弹窗
         # （任务列表里那个「领取奖励」badge 走的是旧 doneTask 逻辑，不带 reward 参数，点了不会出选择框）
-        entry = find_daily_checkin_entry(driver)
+        # 任务列表是异步加载的，先等签到卡片渲染出来，否则会退回旧按钮走错流程
+        entry = None
+        entry_wait_end = time.time() + 15
+        while time.time() < entry_wait_end:
+            entry = find_daily_checkin_entry(driver)
+            if entry is not None:
+                break
+            time.sleep(0.5)
+
         state = None
+        cap_result = None
+        logger_adapter.info(f"签到卡片入口: {'已找到' if entry is not None else '未找到（将退回旧按钮）'}")
 
         if entry is not None:
             logger_adapter.info("检测到新版签到卡片，打开奖励选择弹窗")
@@ -1257,9 +1615,29 @@ def run_checkin(account_user=None, account_pwd=None):
         logger_adapter.info(f"签到后页面状态: {state}")
 
         if state == "cap":
-            logger_adapter.info("检测到「人机验证」（Cap），点击验证等待本地计算")
-            cap_result = handle_cap_captcha(driver, timeout=150)
-            logger_adapter.info(f"人机验证处理结果: {cap_result}")
+            logger_adapter.info("检测到「人机验证」（Cap），用真实鼠标点击并等待本地计算")
+            cap_res = handle_cap_captcha(driver, timeout=150)
+            cap_result = cap_res.get("result")
+            cap_token = cap_res.get("token") or ""
+            msg = f"{cap_result}"
+            if cap_result == "done":
+                msg += f"(token {len(cap_token)} 位)"
+            if cap_res.get("error"):
+                msg += f" | {cap_res['error']}"
+            logger_adapter.info(f"人机验证处理结果: {msg}")
+
+            # token 拿到了但页面没自己提交（或提交被中断），用页面 axios 补交一次
+            if cap_token:
+                time.sleep(3)
+                chk = get_daily_reward_state(driver) or {}
+                done_now = "已签到" in (chk.get("title") or "") or "已领取" in (chk.get("status") or "")
+                if not done_now:
+                    ok_sub, info = submit_task_with_token(driver, cap_token)
+                    logger_adapter.info(f"补交任务: {'成功' if ok_sub else '失败'} {info}")
+                    if ok_sub:
+                        time.sleep(2)
+            else:
+                logger_adapter.warning("未拿到 cap_token，页面不会提交任务（这一步失败通常是被人机验证拒绝）")
             time.sleep(2)
         elif state == "captcha":
             logger_adapter.info("处理验证码")
@@ -1288,8 +1666,14 @@ def run_checkin(account_user=None, account_pwd=None):
         if not ok:
             logger_adapter.error(f"签到结果校验失败: {evidence}")
             dump_task_log(driver)
+            dump_axios_log(driver)
+            # 把断点写进返回值，通知里也能直接看到卡在哪一步
+            detail = f"state={state},cap={cap_result},entry={'ok' if entry is not None else 'none'}"
+            errs = (read_cap_watch(driver) or {}).get("errors") or []
+            if errs:
+                detail += f",capErr={errs[-1].get('code')}"
             return {
-                'status': False, 'msg': f'签到未生效: {evidence}', 'points': 0,
+                'status': False, 'msg': f'签到未生效[{detail}]: {evidence}', 'points': 0,
                 'username': masked_user,
                 'retries': retry_stats['count']
             }
@@ -1518,7 +1902,7 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
     logger = logging.getLogger(__name__)
 
-    ver = "2.7 (Cap 人机验证)"
+    ver = "2.8 (Cap 真实点击 + 自动补交)"
     logger.info("------------------------------------------------------------------")
     logger.info(f"雨云自动签到工作流 v{ver}")
     logger.info("------------------------------------------------------------------")
