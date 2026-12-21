@@ -302,8 +302,9 @@ jobs:
           MAX_WORKERS: "1"
           # Cap solver 工作线程数，默认 1；账号间串行求解，避免 PoW 互相拖慢
           CAP_WORKER_COUNT: "1"
-          # 最大重试次数（修复前该值未被代码读取而实际走默认 2；现生效，设 2 保持原有 3 次尝试的行为不变）
-          MAX_RETRIES: "2"
+          # 最大重试次数：1 = 失败账号最多重试一次（首次尝试 + 1 次重试）。
+          # 单账号含 Cap PoW 约 2~3 分钟，重试到第 3 次会显著拉长多账号整轮耗时。
+          MAX_RETRIES: "1"
           # 仅执行第 N 个账号（1 起，留空=全部）。手动触发时可填 1 先跑通单账号
           CHECKIN_ACCOUNT_INDEX: ${{ inputs.account_index }}
 

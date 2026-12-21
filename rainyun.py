@@ -70,19 +70,24 @@ def write_checkin_state(date_str, path=None):
 
 
 def should_skip_notify(final_results, failed_count, total, notify_enabled=True,
-                       notify_only_failure=False):
+                       notify_only_failure=False, skip_all_done=False):
     """判断本轮是否跳过通知，返回 (skip, reason)。
 
-    抽成纯函数便于单测。重复触发（手动重跑或定时补触发）时，若全部账号
-    此前已签到（未真正领取），应跳过重复推送，避免一天收到多条内容相同的通知。
+    抽成纯函数便于单测。
+
+    默认（skip_all_done=False）每轮运行结束都要推送：签到成功还是失败、
+    各账号当前积分多少，是用户每轮都需要的观测结果，不能因为「今日已签到」
+    就把整轮通知吞掉。确实想避免一天多条重复通知时，可显式设
+    NOTIFY_SKIP_ALL_DONE=true 恢复旧的去重行为。
     """
     if not notify_enabled:
         return True, "已按输入关闭通知（NOTIFY_ENABLED=false）"
     if notify_only_failure and failed_count == 0:
         return True, "所有账号签到成功，跳过推送通知（NOTIFY_ONLY_FAILURE=true）"
-    already_done_count = len([r for r in final_results if r and r.get('already_done')])
-    if failed_count == 0 and already_done_count == total:
-        return True, "本次全部账号均为「今日已签到」，跳过重复推送"
+    if skip_all_done:
+        already_done_count = len([r for r in final_results if r and r.get('already_done')])
+        if failed_count == 0 and already_done_count == total:
+            return True, "本次全部账号均为「今日已签到」，跳过重复推送（NOTIFY_SKIP_ALL_DONE=true）"
     return False, ""
 
 # 模块级配置（供导入复用与测试；语义与原 __main__ 定义保持一致）
@@ -1200,6 +1205,34 @@ def read_points(driver):
         logger.debug(f"读取积分失败: {type(points_error).__name__}")
         return None
 
+
+def safe_read_points(driver, fallback=None):
+    """失败路径也尽量回填「当前积分」。
+
+    失败账号的积分同样要进通知，否则明细里只剩一个 0，无法区分
+    「没签到」和「本来就没有积分」。driver 仍存活时读一次页面积分，
+    读不到则退回 fallback（例如签到前快照），再不行返回 fallback/None 表示未知。
+    """
+    try:
+        if driver is not None:
+            points = read_points(driver)
+            if points is not None:
+                return points
+    except Exception as points_error:
+        logger.debug(f"失败路径读取积分异常: {type(points_error).__name__}")
+    return fallback
+
+
+def format_points(points):
+    """通知里的积分展示：0/None 统一显示「未获取」，避免把「没读到」说成 0 积分。"""
+    try:
+        value = int(points)
+    except (TypeError, ValueError):
+        value = 0
+    if value <= 0:
+        return "未获取"
+    return f"{value}（约 ¥{value / 2000:.2f}）"
+
 def get_url_from_style(style):
     import re
     # 与验证码样式解析同理：re.search 返回 None 时直接 .group(1) 会抛误导性 AttributeError
@@ -1430,7 +1463,7 @@ def run_checkin(account_user=None, account_pwd=None):
                                f"请检查 Secrets 中的 RAINYUN_USER / RAINYUN_PASS")
                 logger_adapter.error(f"登录失败: {fail_reason}")
                 return {
-                    'status': False, 'msg': fail_reason, 'points': 0,
+                    'status': False, 'msg': fail_reason, 'points': safe_read_points(driver),
                     'username': masked_user,
                     'retries': retry_stats['count'],
                     'already_done': already_done
@@ -1442,7 +1475,7 @@ def run_checkin(account_user=None, account_pwd=None):
                     f"登录超时（30 秒内无跳转也无错误提示），当前页面: {current_url}"
                     f" | 登录表单仍在: {login_form_present}")
                 return {
-                    'status': False, 'msg': '登录超时（30 秒内无跳转也无错误提示）', 'points': 0,
+                    'status': False, 'msg': '登录超时（30 秒内无跳转也无错误提示）', 'points': safe_read_points(driver),
                     'username': masked_user,
                     'retries': retry_stats['count'],
                     'already_done': already_done
@@ -1463,7 +1496,7 @@ def run_checkin(account_user=None, account_pwd=None):
             logger_adapter.error(f"未定位到签到入口，当前 URL: {driver.current_url}")
             dump_page_hints(driver)
             return {
-                'status': False, 'msg': '未找到签到按钮（页面结构可能已更新）', 'points': 0,
+                'status': False, 'msg': '未找到签到按钮（页面结构可能已更新）', 'points': safe_read_points(driver),
                 'username': masked_user,
                 'retries': retry_stats['count'],
                 'already_done': already_done
@@ -1481,7 +1514,7 @@ def run_checkin(account_user=None, account_pwd=None):
             return {
                 'status': False,
                 'msg': '签到按钮文本为空' if kind == "empty" else '签到按钮文案无法识别',
-                'points': 0,
+                'points': safe_read_points(driver),
                 'username': masked_user,
                 'retries': retry_stats['count'],
                 'already_done': already_done
@@ -1495,7 +1528,7 @@ def run_checkin(account_user=None, account_pwd=None):
             return {
                 'status': False,
                 'msg': f'账号状态为「{btn_text}」，需先完成绑定或实名认证',
-                'points': 0,
+                'points': safe_read_points(driver),
                 'username': masked_user,
                 'retries': retry_stats['count'],
                 'already_done': already_done,
@@ -1716,7 +1749,7 @@ def run_checkin(account_user=None, account_pwd=None):
                             return {
                                 'status': False,
                                 'msg': f'签到前需完成前置条件: {title_text[:30]}',
-                                'points': 0,
+                                'points': safe_read_points(driver),
                                 'username': masked_user,
                                 'retries': retry_stats['count'],
                                 'already_done': already_done,
@@ -1787,7 +1820,7 @@ def run_checkin(account_user=None, account_pwd=None):
                 return {
                     'status': False,
                     'msg': f'点击后未能确认签到生效（{verify_reason}）',
-                    'points': points_before if points_before is not None else 0,
+                    'points': safe_read_points(driver, points_before),
                     'username': masked_user,
                     'retries': retry_stats['count'],
                     'already_done': already_done
@@ -1818,7 +1851,7 @@ def run_checkin(account_user=None, account_pwd=None):
         return {
             'status': False,
             'msg': f'执行异常: {str(e)[:50]}...',
-            'points': 0,
+            'points': safe_read_points(driver),
             'username': masked_user,
             'retries': retry_stats['count'],
             'already_done': already_done
@@ -1906,10 +1939,12 @@ def run_all_accounts():
     # 处理完再取日期会把前一天的签到记成第二天，导致次日被误判为已完成。
     run_date = beijing_today()
 
-    # 兼容读取：优先工作流配置的 MAX_RETRIES，其次旧名 CHECKIN_MAX_RETRIES，默认 2
+    # 兼容读取：优先工作流配置的 MAX_RETRIES，其次旧名 CHECKIN_MAX_RETRIES，默认 1
+    # 默认 1 = 失败账号「最多重试一次」（首次尝试 + 1 次重试），
+    # 原默认 2（最多 3 次）在多账号 + 单账号 2~3 分钟的耗时下会吃掉大量运行额度。
     # min_value=0：负数会让 while 条件首次即失败，导致一个账号都不签
     max_retries = _safe_int_value(
-        os.getenv("MAX_RETRIES") or os.getenv("CHECKIN_MAX_RETRIES"), 2, "MAX_RETRIES", min_value=0)
+        os.getenv("MAX_RETRIES") or os.getenv("CHECKIN_MAX_RETRIES"), 1, "MAX_RETRIES", min_value=0)
     # min_value=1：ThreadPoolExecutor 拒绝非正数；上限 4：单实例 Chrome 约 300–500MB，
     # 并发过高会耗尽 runner 内存导致整轮失败。
     # 默认 1（串行）：并发跑 Cap PoW 会互相抢 CPU，PoW 从 30 秒级拖到 130 秒级，
@@ -2050,8 +2085,11 @@ def run_all_accounts():
 
     if accounts:
         notify_enabled = os.getenv("NOTIFY_ENABLED", "true").strip().lower() != "false"
+        # 默认 false：每轮都推送（含全部已签到的场景），需要去重时显式开启
+        skip_all_done = os.getenv("NOTIFY_SKIP_ALL_DONE", "false").strip().lower() == "true"
         skip_notify, skip_reason = should_skip_notify(
-            final_results, failed_count, len(accounts), notify_enabled, notify_only_failure)
+            final_results, failed_count, len(accounts), notify_enabled, notify_only_failure,
+            skip_all_done)
         if skip_notify:
             logger.info(skip_reason)
         else:
@@ -2096,11 +2134,18 @@ def run_all_accounts():
                 for i, result in enumerate(final_results, 1):
                     if not result:
                         # 理论上不应出现（异常路径已补占位结果），保留兜底以免明细缺行
-                        notification_content += f"\n{i}. 未执行（任务未返回结果）"
+                        notification_content += (
+                            f"\n{i}. 未执行（任务未返回结果）｜当前积分 未获取")
                     elif result['status']:
-                        notification_content += f"\n{i}. {result['username']}: ✅ 成功 - 积分 {result['points']}"
+                        notification_content += (
+                            f"\n{i}. {result['username']}: ✅ 成功 - 积分 "
+                            f"{format_points(result.get('points'))}")
                     else:
-                        notification_content += f"\n{i}. {result['username']}: ❌ 失败 - {result['msg']}"
+                        # 失败账号也要带上当前积分：只报失败原因时无法判断
+                        # 该账号余额是否受影响，用户仍需看到「当前的积分结果」
+                        notification_content += (
+                            f"\n{i}. {result['username']}: ❌ 失败 - {result['msg']}"
+                            f"｜当前积分 {format_points(result.get('points'))}")
                 
                 send_result = notify.send(notification_title, notification_content)
                 # 三态语义：ok=已送达；skipped=运维按 SKIP_PUSH_TITLE 主动跳过（不算失败，
@@ -2135,7 +2180,7 @@ if __name__ == "__main__":
     # 配置（timeout/debug/linux/user/pwd）与 logger 已在模块级初始化，此处不再重复定义
     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
-    ver = "2.8 (Selenium + Cap PoW)"
+    ver = "2.9 (Selenium + Cap PoW)"
     logger.info("------------------------------------------------------------------")
     logger.info(f"雨云自动签到工作流 v{ver}")
     logger.info("------------------------------------------------------------------")

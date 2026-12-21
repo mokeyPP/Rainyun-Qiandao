@@ -140,8 +140,8 @@ RAINYUN_USER=your_username
 RAINYUN_PASS=your_password
 DEBUG=false
 LINUX_MODE=false
-MAX_WORKERS=2
-MAX_RETRIES=2
+MAX_WORKERS=1
+MAX_RETRIES=1
 ```
 
 多账户配置：
@@ -155,8 +155,8 @@ pass2
 pass3
 DEBUG=false
 LINUX_MODE=false
-MAX_WORKERS=2
-MAX_RETRIES=2
+MAX_WORKERS=1
+MAX_RETRIES=1
 ```
 
 ### 使用 GitHub Actions 自动签到
@@ -203,8 +203,9 @@ MAX_RETRIES=2
 |--------|------|--------|------|
 | RAINYUN_USER | 雨云用户名（支持多行，每行一个用户名） | - | ✅ |
 | RAINYUN_PASS | 雨云密码（支持多行，每行一个密码，需与用户名数量匹配） | - | ✅ |
-| MAX_WORKERS | 最大并发线程数（上限 4，避免同时启动过多 Chrome 耗尽内存） | 2 | ❌ |
-| MAX_RETRIES | 失败账号的最大重试轮数（总尝试次数 = 该值 + 1） | 2 | ❌ |
+| MAX_WORKERS | 最大并发线程数（上限 4，避免同时启动过多 Chrome 耗尽内存）。**默认 1**：并发跑 Cap PoW 会互抢 CPU，PoW 从 30 秒级拖到 130 秒级，反而更容易判失败 | 1 | ❌ |
+| CAP_WORKER_COUNT | Cap solver 的 worker 数。留空时组件会占满可用核心，与并发的另一个 Chrome 抢 CPU，故默认 1 | 1 | ❌ |
+| MAX_RETRIES | 失败账号的最大重试轮数（总尝试次数 = 该值 + 1）。**默认 1 = 最多重试一次**（首次尝试 + 1 次重试），避免多账号时把运行额度耗在反复补跑上 | 1 | ❌ |
 | CHECKIN_RETRY_WAIT | 每轮重试前的等待秒数 | 60 | ❌ |
 | CHECKIN_ACCOUNT_INDEX | 仅执行第 N 个账号（1 起，0 或留空 = 全部）。用于在部分账号未就绪时先验证单个账号；该模式**不写入全局签到状态**，不会导致其余账号当天被跳过 | 0 | ❌ |
 | MAX_DELAY | 账号错峰启动的随机延时上限（秒，实际在 5 与该值之间随机；该值小于 5 时下界同取该值） | 15 | ❌ |
@@ -216,8 +217,9 @@ MAX_RETRIES=2
 | DEBUG | 是否启用调试模式（true/false） | false | ❌ |
 | NOTIFY_ONLY_FAILURE | 仅在有失败账号时推送通知（true/false） | false | ❌ |
 | NOTIFY_ENABLED | 是否推送通知（设为 `false` 可静默运行，主要供手动调试使用） | true | ❌ |
+| NOTIFY_SKIP_ALL_DONE | 全部账号「今日已签到」时跳过推送（true/false）。默认 `false`：每轮都推送，保证能看到各账号当前积分 | false | ❌ |
 | HITOKOTO | 是否在通知末尾附加随机一言（true/false）。关闭可省去一次外部请求 | true | ❌ |
-| CHECKIN_MAX_RETRIES | `MAX_RETRIES` 的旧名称，仅在未设置 `MAX_RETRIES` 时生效 | 2 | ❌ |
+| CHECKIN_MAX_RETRIES | `MAX_RETRIES` 的旧名称，仅在未设置 `MAX_RETRIES` 时生效 | 1 | ❌ |
 
 ### 关键设置
 
@@ -228,7 +230,9 @@ MAX_RETRIES=2
 - 验证码图片全程内存传递，不写入共享文件，多账号并发互不影响
 - Cap 验证：需 Xvfb 有头模式并保持干净浏览器（`CLEAN_BROWSER=true`），否则 PoW 无法完成、签到会停在验证环节
 - Cap 验证的四个前提：① 窗口尺寸必须小于虚拟屏幕（干净模式用 1260×900，屏幕为 1280×1024）；② 不注入伪造 UA；③ 禁用后台定时器节流；④ 点击验证按钮前产生真实鼠标轨迹（落点取页面中下部，避开顶部导航栏）
-- Cap 领取确认窗口 120 秒（实测 13~35 秒完成，约 3.5 倍余量）；工作流 `timeout-minutes: 45`
+- Cap 补提交（v2.8）：前端只在点「500 积分」的瞬间发一次 `/user/reward/tasks`，PoW 尚未算出 token 时该请求会被 400（code=10004）拒绝，且**前端不会自动补发**。脚本现在监听 solve 事件，PoW 就绪后自动重新点一次「500 积分」补提交（最多 3 次、间隔 ≥8 秒），每次补提交把确认窗口延长 60 秒；新版签到确认窗口由 120 秒放宽到 240 秒
+- 「今日已签到」路径修正（v2.8）：入口按钮显示「已签到/已完成」时按达成处理，此前该路径会因 `verified` 未赋值落进失败分支（表现为「执行异常」）
+- Cap 领取确认窗口 240 秒（实测顺畅时 13~35 秒完成，并发抢 CPU 时会拖到 130 秒以上，故按最坏情况留余量）；工作流 `timeout-minutes: 45`
 
 ### 通知机制
 
@@ -242,6 +246,8 @@ MAX_RETRIES=2
 | 签到成功但通知渠道全部失败 | failure | 工作流兜底通知 |
 
 - 通知内容包含运行时间（北京时间）、触发方式（定时任务/手动触发）、运行日志链接
+- **每轮运行结束（无论账号成功还是失败）都会推送一条汇总通知**：`NOTIFY_ONLY_FAILURE` 默认 `false`；明细里每个账号都带「当前积分」——成功账号为签到后积分，失败账号为页面实时读到的积分，读不到时显示「未获取」，不会把「没读到」显示成 0 积分
+- 全部账号「今日已签到」时默认同样推送（保证每轮结果与积分可见）；想避免一天多条重复通知可设 `NOTIFY_SKIP_ALL_DONE=true`
 - 手动触发工作流时，`notify` 输入默认关闭推送，避免调试干扰每日通知
 - 兜底通知仅在脚本未能成功发出通知时发送；脚本会写入 `.notify_sent` 标记供工作流判断
 - **兜底通知只支持 Server 酱、Bark、飞书三种渠道**（环境失败时 Python 尚未就绪，只能用纯 curl）。若只配置了 SMTP、钉钉、Telegram 等渠道，**脚本本身能正常通知，但「Python/依赖/Chrome 安装失败」这类早期错误收不到告警**——建议至少额外配置 `PUSH_KEY`
@@ -283,7 +289,8 @@ MAX_RETRIES=2
 
 - 等待所有账户完成后统一重试失败账户
 - 每轮重试前等待 `CHECKIN_RETRY_WAIT` 秒（默认 60 秒）
-- 重试轮数由 `MAX_RETRIES` 控制（默认 2，即最多 3 次尝试）
+- **默认只重试一次**：`MAX_RETRIES` 默认 1，即首次尝试 + 最多 1 次重试（共 2 次）；需要更保守可设 0（不重试），更激进可设 2（共 3 次）
+- 账号侧条件不满足（未绑定/未实名）时标记 `retryable=False`，不进入重试，避免白跑
 
 ## 测试
 
@@ -347,6 +354,10 @@ pip install -r requirements.txt
 - Cookie 缓存
 
 ## 版本历史
+
+### v2.9 (2026-12-21)
+- ⚡ 失败账号默认最多重试一次（`MAX_RETRIES` 默认 1，共 2 次尝试），缩短多账号整轮耗时
+- ✨ 每轮结束无论成功或失败都推送通知，并在明细中输出每个账号的当前积分（失败账号同样显示）
 
 ### v2.7 (2026-12-12)
 

@@ -59,9 +59,15 @@ class SkipNotifyTests(unittest.TestCase):
         skip, _ = rainyun.should_skip_notify(results, 0, 1)
         self.assertFalse(skip)
 
-    def test_all_already_done_skips(self):
+    def test_all_already_done_notifies_by_default(self):
+        """默认每轮都推送：各账号当前积分是每轮都要看的观测结果。"""
         results = [{'status': True, 'already_done': True}]
-        skip, reason = rainyun.should_skip_notify(results, 0, 1)
+        skip, _ = rainyun.should_skip_notify(results, 0, 1)
+        self.assertFalse(skip)
+
+    def test_all_already_done_skips_when_explicitly_enabled(self):
+        results = [{'status': True, 'already_done': True}]
+        skip, reason = rainyun.should_skip_notify(results, 0, 1, skip_all_done=True)
         self.assertTrue(skip)
         self.assertIn("今日已签到", reason)
 
@@ -158,3 +164,27 @@ class BlockedProbeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PointsAndRetryLimitTests(unittest.TestCase):
+    """通知里的积分展示与重试上限（最多重试一次）。"""
+
+    def test_format_points_unknown_shows_placeholder(self):
+        self.assertEqual(rainyun.format_points(None), "未获取")
+        self.assertEqual(rainyun.format_points(0), "未获取")
+        self.assertEqual(rainyun.format_points("abc"), "未获取")
+
+    def test_format_points_with_value(self):
+        self.assertIn("24000", rainyun.format_points(24000))
+        self.assertIn("¥12.00", rainyun.format_points(24000))
+
+    def test_safe_read_points_falls_back_without_driver(self):
+        self.assertEqual(rainyun.safe_read_points(None), None)
+        self.assertEqual(rainyun.safe_read_points(None, 880), 880)
+
+    def test_default_max_retries_is_one(self):
+        """默认 MAX_RETRIES=1 → 首次尝试 + 最多 1 次重试。"""
+        import inspect
+        src = inspect.getsource(rainyun.run_all_accounts)
+        self.assertIn('os.getenv("MAX_RETRIES") or os.getenv("CHECKIN_MAX_RETRIES"), 1',
+                      src)
