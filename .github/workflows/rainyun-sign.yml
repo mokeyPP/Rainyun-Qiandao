@@ -295,8 +295,13 @@ jobs:
           DEBUG: "false"
           # 确保使用系统路径中的ChromeDriver
           CHROMEDRIVER_PATH: "chromedriver"
-          # 最大并发线程数（默认2）
-          MAX_WORKERS: "2"
+          # 最大并发线程数：必须为 1。
+          # 并发 2 时多个账号同时竞争 Cap PoW 的 CPU，账号 1 的 solve 事件被推迟到
+          # 131 秒后才出现，确认窗口耗尽而判定失败。代码默认已是 1，此处显式固定，
+          # 避免 workflow 覆盖代码默认值。
+          MAX_WORKERS: "1"
+          # Cap solver 工作线程数，默认 1；账号间串行求解，避免 PoW 互相拖慢
+          CAP_WORKER_COUNT: "1"
           # 最大重试次数（修复前该值未被代码读取而实际走默认 2；现生效，设 2 保持原有 3 次尝试的行为不变）
           MAX_RETRIES: "2"
           # 仅执行第 N 个账号（1 起，留空=全部）。手动触发时可填 1 先跑通单账号
@@ -354,6 +359,8 @@ jobs:
           PUSH_KEY: ${{ secrets.PUSH_KEY }}
           BARK_PUSH: ${{ secrets.BARK_PUSH }}
           FSKEY: ${{ secrets.FSKEY }}
+          PUSH_PLUS_TOKEN: ${{ secrets.PUSH_PLUS_TOKEN }}
+          PUSH_PLUS_USER: ${{ secrets.PUSH_PLUS_USER }}
           REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           TRIGGER_EVENT: ${{ github.event_name }}
@@ -361,9 +368,10 @@ jobs:
         run: |
           # 原实现只认 PUSH_KEY（Server 酱），导致只用 Bark/飞书的用户
           # 在「签到脚本根本没启动」这类环境失败时完全收不到告警。
-          # 现支持三种纯 curl 渠道，任一配置成功即算送达。
-          if [ -z "$PUSH_KEY" ] && [ -z "$BARK_PUSH" ] && [ -z "$FSKEY" ]; then
-            echo "未配置任何兜底通知渠道（PUSH_KEY / BARK_PUSH / FSKEY），跳过失败通知"
+          # 现支持四种纯 curl 渠道，任一配置成功即算送达。
+          # 其中 PushPlus（PUSH_PLUS_TOKEN）即微信推送，签到脚本崩溃/未启动时也能送达微信。
+          if [ -z "$PUSH_KEY" ] && [ -z "$BARK_PUSH" ] && [ -z "$FSKEY" ] && [ -z "$PUSH_PLUS_TOKEN" ]; then
+            echo "未配置任何兜底通知渠道（PUSH_KEY / BARK_PUSH / FSKEY / PUSH_PLUS_TOKEN），跳过失败通知"
             exit 0
           fi
           if [ "$NOTIFY_ENABLED" = "false" ]; then
@@ -436,6 +444,26 @@ jobs:
               SENT=1
             else
               echo "飞书推送失败"
+            fi
+          fi
+
+          # ---- PushPlus（微信推送）----
+          if [ -n "$PUSH_PLUS_TOKEN" ]; then
+            echo "正在发送失败通知到 PushPlus（微信）..."
+            # 优先 jq；早期失败时 runner 可能还没装 jq（安装 Chrome 步骤里才 apt 装），
+            # 此时用 runner 自带的 python3 拼 JSON，保证环境类失败也能推到微信。
+            if command -v jq >/dev/null 2>&1; then
+              PAYLOAD=$(jq -n --arg t "$TITLE" --arg b "$DESP" --arg tk "$PUSH_PLUS_TOKEN" --arg tp "${PUSH_PLUS_USER:-}" \
+                '{token:$tk, title:$t, content:$b, template:"txt"} + (if $tp != "" then {topic:$tp} else {} end)')
+            else
+              PAYLOAD=$(python3 -c 'import json,sys;d={"token":sys.argv[1],"title":sys.argv[2],"content":sys.argv[3],"template":"txt"};print(json.dumps(d if not sys.argv[4] else dict(d,topic=sys.argv[4])))' \
+                "$PUSH_PLUS_TOKEN" "$TITLE" "$DESP" "${PUSH_PLUS_USER:-}")
+            fi
+            if curl -s --connect-timeout 10 --max-time 30 -X POST "http://www.pushplus.plus/send" \
+                 -H 'Content-Type: application/json' -d "$PAYLOAD" | grep -q '"code":200'; then
+              SENT=1
+            else
+              echo "PushPlus 推送失败"
             fi
           fi
 
