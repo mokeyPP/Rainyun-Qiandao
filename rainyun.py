@@ -541,6 +541,90 @@ NEW_CLAIM_KEYWORD = "去签到"
 # 避免把「1,500 积分」「1.500 积分」这类其它档位误判为目标奖励
 REWARD_PATTERN = re.compile(r"(?<![\d.,])500\s*(?:积分|分)")
 
+# ---- Cap PoW 时序参数 ----
+# 实测（2026-12-21 日志）：同机两个 Chrome 并发跑 Cap 时，账号2 的 PoW 约 34 秒
+# 完成、账号1 拖到 131 秒才 solve。而原实现只等 120 秒，等不到就当失败；
+# 更关键的是前端那次「无 token 提交」已被服务端 400 拒绝，之后没有任何补提交，
+# 账号即便后来算出了 token 也照样判失败。下面几个参数服务于「等够 + 补提交」。
+POLL_WINDOW_NEW_UI = 240          # 新版签到确认窗口（覆盖 PoW 普遍偏慢的账号）
+CAP_RESUBMIT_LIMIT = 3            # PoW 完成后补提交签到的最多次数
+CAP_RESUBMIT_INTERVAL = 8         # 两次补提交之间的最小间隔（秒）
+CAP_RESUBMIT_EXTEND = 60          # 每次补提交后延长确认窗口的秒数
+
+
+def read_cap_state(driver):
+    """读取 Cap 组件的 PoW 状态。
+
+    PoW 完成的可靠信号只有两种：document 上的 solve 事件、或组件上的 token
+    属性。data-state 在部分版本不更新，不能单独作为判定依据。
+
+    返回 dict（读取失败返回空 dict）：has_widget / state / solve_count / has_token
+    """
+    try:
+        raw = driver.execute_script("""
+            const w = document.querySelector('cap-widget');
+            let token = '';
+            if (w) {
+              token = w.getAttribute('data-cap-token') || w.getAttribute('data-token') || '';
+              if (!token && w.shadowRoot) {
+                const el = w.shadowRoot.querySelector('[data-cap-token]');
+                if (el) token = el.getAttribute('data-cap-token') || '';
+              }
+            }
+            const ev = (window.__capEvents || []).filter(e => e.t === 'solve');
+            return JSON.stringify({
+              has_widget: !!w,
+              state: w ? (w.getAttribute('data-state') || '') : '',
+              solve_count: ev.length,
+              has_token: !!token
+            });
+        """)
+        data = json.loads(raw) if raw else {}
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def resubmit_reward(driver, logger_adapter):
+    """PoW 完成后重新提交一次签到。
+
+    服务端行为：/user/reward/tasks 在 cap_token 缺失/无效时返回 400 + code=10004。
+    前端只在点「500 积分」的瞬间发一次请求，那次请求若在 PoW 出 token 之前发出，
+    被拒后不会自动补发。因此必须由脚本在 solve 事件到达后重新点一次「500 积分」，
+    让前端带新 token 再发一次，否则该账号只能等下一轮整体重试。
+
+    返回 True 表示已重新点击；False 表示按钮不可用（已领取/弹窗关闭/文案变化）。
+    """
+    modules = import_selenium_modules()
+    By = modules['By']
+    ActionChains = modules['ActionChains']
+    target = None
+    try:
+        buttons = driver.find_elements(By.CSS_SELECTOR, NEW_REWARD_CSS)
+    except Exception:
+        return False
+    for btn in buttons:
+        try:
+            text = re.sub(r"\s+", "", btn.text or "")
+        except Exception:
+            continue
+        if REWARD_PATTERN.search(text):
+            target = btn
+            break
+    if target is None:
+        return False
+    try:
+        if not (target.is_displayed() and target.is_enabled()):
+            return False
+        # 用真实鼠标点击而非 JS click：与首次领取保持一致，降低被判脚本触发的概率
+        ActionChains(driver).move_to_element(target).pause(0.2).click().perform()
+        logger_adapter.info("Cap PoW 已就绪，重新点击 500 积分补提交签到")
+        return True
+    except Exception as exc:
+        logger_adapter.warning(f"补提交签到点击失败: {type(exc).__name__}")
+        return False
+
+
 def classify_checkin_button(text):
     """把按钮文案归类为 claim / done / blocked / empty / unknown。
 
@@ -800,12 +884,15 @@ def click_cap_trigger(driver, wait_seconds, logger_adapter):
         pass
     # 点击前做少量真实鼠标位移，降低「零位移 JS 点击」被识别为脚本的概率
     _cap_human_move(driver)
-    # 提示 Cap 使用 2 个 solver worker：默认可能占满全部核心，
-    # 导致 instrumentation 脚本抢不到 CPU 而在 20 秒内无法应答（instr_timeout）
+    # Cap solver 的 worker 数：不设置时组件会占满可用核心，与并发运行的另一个
+    # Chrome 抢 CPU —— 这是同机并发时 PoW 从 30 秒级拖到 130 秒级的直接原因。
+    # 由 CAP_WORKER_COUNT 控制，默认 1：并发场景下算力应留给 PoW 本身而非并行度。
+    cap_workers = _safe_int_value(
+        os.getenv("CAP_WORKER_COUNT"), 1, "CAP_WORKER_COUNT", min_value=1)
     try:
         driver.execute_script(
             "const w=document.querySelector('cap-widget');"
-            "if(w) w.setAttribute('data-cap-worker-count','2');")
+            f"if(w) w.setAttribute('data-cap-worker-count','{cap_workers}');")
     except Exception:
         pass
     # 记录最后一次点击尝试的状态，供超时后的诊断使用。
@@ -1417,8 +1504,17 @@ def run_checkin(account_user=None, account_pwd=None):
                 'retryable': False
             }
 
+        # 预置判定变量：`if not verified` 在两个分支之后统一执行，而 done 分支
+        # 不经过下面的领取流程。不预置会在「今日已签到」路径上抛 NameError
+        # （verified 未赋值），进而被外层 except 吞成「执行异常」。
+        verified = False
+        cap400_seen = False
         if kind == "done":
             already_done = True
+            # 入口按钮已是「已签到/已完成」= 今日目标已达成，按成功收尾；
+            # 否则会落进 `if not verified` 被误判为失败
+            verified = True
+            verify_reason = f"入口按钮显示 [{btn_text}]，今日已完成"
             logger_adapter.info(f"今日已签到（按钮显示: {btn_text}）")
         else:
             points_before = read_points(driver)
@@ -1435,7 +1531,13 @@ def run_checkin(account_user=None, account_pwd=None):
                 logger_adapter.info(
                     f"选择签到奖励: {'500 积分' if reward_matched else '回退首个按钮'}")
                 reward.click()
-                click_cap_trigger(driver, 10, logger_adapter)
+                # Cap 组件是异步挂载的，10 秒窗口在并发场景下会不够；而且
+                # 「没点到 trigger」意味着 PoW 根本没启动，后面那次提交必然 400，
+                # 所以点不到时必须补一次，而不是当作已触发继续往下走
+                if not click_cap_trigger(driver, 15, logger_adapter):
+                    logger_adapter.warning("未点击到 Cap 触发按钮，2 秒后重试一次")
+                    time.sleep(2)
+                    click_cap_trigger(driver, 10, logger_adapter)
             else:
                 logger_adapter.info("点击领取奖励")
                 earn.click()
@@ -1463,9 +1565,16 @@ def run_checkin(account_user=None, account_pwd=None):
             # 新版需要等 Cap PoW 计算与领取生效。实测约 13~35 秒完成，窗口取 120 秒
             # （约 3.5 倍余量）。工作流超时已放宽到 45 分钟，6 个账号全部卡住时
             # 3 批并发约需 31 分钟仍在上限内，无需为压缩总时长而牺牲 PoW 变慢的容忍度
-            poll_deadline = time.time() + (120 if is_new_ui else 8)
+            poll_deadline = time.time() + (POLL_WINDOW_NEW_UI if is_new_ui else 8)
             diag_logged = False
             cap_state_logged = False
+            # Cap 补提交状态。cap400_seen：本次签到收到过 cap_token 缺失的 400；
+            # resubmit_count/last_resubmit_at：补提交次数与节流时间；
+            # solve_count_before：基线 solve 事件数，用于判断「PoW 刚刚完成」
+            cap400_seen = False
+            resubmit_count = 0
+            last_resubmit_at = 0.0
+            solve_count_before = int(read_cap_state(driver).get('solve_count') or 0)
             while time.time() < poll_deadline:
                 time.sleep(3 if is_new_ui else 2)
                 status_text = ""
@@ -1508,10 +1617,11 @@ def run_checkin(account_user=None, account_pwd=None):
                                 # code=10004。它不是「未绑定」也不是「已签到」，
                                 # 而是人机验证未通过，避免再按绑定方向误判。
                                 if 'reward/tasks' in low and '400' in low:
+                                    cap400_seen = True
                                     logger_adapter.warning(
                                         "签到接口返回 400：按同类实现对应 code=10004，"
                                         "表示 cap_token 缺失或无效（人机验证未通过），"
-                                        "并非未绑定或已签到")
+                                        "并非未绑定或已签到；将在 Cap PoW 就绪后补提交")
                     except Exception:
                         pass
                 # 诊断：签到结果通常以 toast 呈现（「签到成功」/「今日已签到」），
@@ -1552,6 +1662,26 @@ def run_checkin(account_user=None, account_pwd=None):
                     except Exception as captcha_error:
                         logger_adapter.warning(
                             f"迟到验证码处理异常: {type(captcha_error).__name__}")
+                # Cap 补提交：PoW 完成（solve 事件增加或组件已带 token）后重新点一次
+                # 奖励按钮。原实现只被动等 UI 变化，token 姗姗来迟时那次 400 永远
+                # 不会被补发，账号1 的失败就是这条路径
+                if is_new_ui and resubmit_count < CAP_RESUBMIT_LIMIT:
+                    cap_now = read_cap_state(driver)
+                    solve_now = int(cap_now.get('solve_count') or 0)
+                    cap_solved = solve_now > solve_count_before or bool(cap_now.get('has_token'))
+                    if (cap_solved
+                            and time.time() - last_resubmit_at >= CAP_RESUBMIT_INTERVAL):
+                        if resubmit_reward(driver, logger_adapter):
+                            resubmit_count += 1
+                            last_resubmit_at = time.time()
+                            solve_count_before = solve_now
+                            cap400_seen = False
+                            # 补提交后重新给足确认窗口：PoW 慢的账号需要更长时间才出「已领取」
+                            poll_deadline = max(
+                                poll_deadline, time.time() + CAP_RESUBMIT_EXTEND)
+                        else:
+                            # 按钮已不可点通常意味着已领取/弹窗关闭，下一轮轮询会读到状态
+                            last_resubmit_at = time.time()
                 try:
                     if is_new_ui:
                         # 新版完成信号：弹窗内状态变「已领取」，或入口按钮变「已完成」
@@ -1636,6 +1766,12 @@ def run_checkin(account_user=None, account_pwd=None):
                 # 走到这里说明点了「去签到」却没等到「已领取 / 已完成」。
                 # 此时不能当作成功：否则会写入当日状态、后续运行全部跳过，
                 # 真正的未领取被永久掩盖。返回失败交由重试机制处理。
+                cap_final = read_cap_state(driver)
+                if not (cap_final.get('has_token')
+                        or int(cap_final.get('solve_count') or 0) > 0):
+                    verify_reason += "；Cap PoW 在窗口内未完成（cap_token 始终缺失）"
+                elif cap400_seen:
+                    verify_reason += "；PoW 已完成但补提交仍被 400 拒绝"
                 logger_adapter.warning(f"点击后未能确认签到生效（{verify_reason}）")
                 # 输出 Cap 事件：solve 存在说明 PoW 已完成、问题在兑换环节；
                 # error 存在则能直接看到拒绝原因，避免只能从 DOM 反推
@@ -1775,8 +1911,10 @@ def run_all_accounts():
     max_retries = _safe_int_value(
         os.getenv("MAX_RETRIES") or os.getenv("CHECKIN_MAX_RETRIES"), 2, "MAX_RETRIES", min_value=0)
     # min_value=1：ThreadPoolExecutor 拒绝非正数；上限 4：单实例 Chrome 约 300–500MB，
-    # 并发过高会耗尽 runner 内存导致整轮失败
-    max_workers = min(_safe_int_env("MAX_WORKERS", 2, min_value=1), 4)
+    # 并发过高会耗尽 runner 内存导致整轮失败。
+    # 默认 1（串行）：并发跑 Cap PoW 会互相抢 CPU，PoW 从 30 秒级拖到 130 秒级，
+    # 反而更容易被判失败；需要并发时显式设置 MAX_WORKERS>1
+    max_workers = min(_safe_int_env("MAX_WORKERS", 1, min_value=1), 4)
     # 账号启动间隔上限（秒）：错峰启动降低同源风控概率，行为与原实现一致
     stagger_delay = _safe_int_env("MAX_DELAY", 15, min_value=0)
 
@@ -1997,7 +2135,7 @@ if __name__ == "__main__":
     # 配置（timeout/debug/linux/user/pwd）与 logger 已在模块级初始化，此处不再重复定义
     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
-    ver = "2.7 (Selenium + Cap PoW)"
+    ver = "2.8 (Selenium + Cap PoW)"
     logger.info("------------------------------------------------------------------")
     logger.info(f"雨云自动签到工作流 v{ver}")
     logger.info("------------------------------------------------------------------")
