@@ -14,7 +14,7 @@ on:
         type: boolean
         default: false
       account_index:
-        description: '仅执行第 N 个账号（1 起，留空=全部）。用于先跑通单个账号'
+        description: '仅执行第 N 个账号（1 起，留空=全部）。用于单独调试某个账号'
         type: string
         required: false
         default: ''
@@ -104,6 +104,21 @@ jobs:
   sign-in:
     needs: test
     runs-on: ubuntu-latest
+    # 方案 A：按账号矩阵拆分，每个账号独占一个 runner。
+    # 背景：多账号在同一 runner 内串行执行时，后续账号复用出口 IP 与 Chrome profile，
+    # 导致 Cap 组件不渲染、cap_token 缺失，签到接口返回 400（code=10004）。
+    strategy:
+      # 任一账号失败不得取消其它账号，否则一个坏账号会连带全轮漏签
+      fail-fast: false
+      matrix:
+        account: [1, 2, 3, 4, 5]
+    # 手动触发填了 account_index 时只跑该账号（单账号调试），其余矩阵任务跳过
+    if: ${{ inputs.account_index == '' || inputs.account_index == '0' || inputs.account_index == format('{0}', matrix.account) }}
+    # 并发组按账号区分，避免不同账号互相顶掉排队运行。
+    # 组名必须与顶层 concurrency 不同：父级与 job 级同名会导致该 job 被取消。
+    concurrency:
+      group: rainyun-signin-matrix-acc${{ matrix.account }}
+      cancel-in-progress: false
     # 防止脚本挂起（如外部服务无响应）长时间占用运行额度
     # v3.0 起单账号最坏路径变长：等 Cap 组件渲染 45s×2 + 签到确认窗口 240s +
     # 补提交延长 60s×3，约 8 分钟/账号；多账号串行（MAX_WORKERS=1）再叠加
@@ -133,20 +148,22 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: temp/checkin-state.txt
-          key: rainyun-state-${{ steps.hash.outputs.user_hash }}-${{ steps.today.outputs.date }}-${{ github.run_id }}
+          # 缓存按账号隔离：矩阵下 5 个 job 并发运行，共用同一 key 会互相覆盖，
+          # 且「清理旧缓存」步骤会删掉其它账号刚保存的条目
+          key: rainyun-state-${{ steps.hash.outputs.user_hash }}-acc${{ matrix.account }}-${{ steps.today.outputs.date }}-${{ github.run_id }}
           restore-keys: |
-            rainyun-state-${{ steps.hash.outputs.user_hash }}-
+            rainyun-state-${{ steps.hash.outputs.user_hash }}-acc${{ matrix.account }}-
 
       - name: 判断今日是否已签到
         id: state
         env:
           TODAY: ${{ steps.today.outputs.date }}
-          ACCOUNT_INDEX: ${{ inputs.account_index }}
+          ACCOUNT_INDEX: ${{ matrix.account }}
         run: |
           mkdir -p temp
           LAST="$(cat temp/checkin-state.txt 2>/dev/null || true)"
-          # 单账号验证模式不参与去重：它只跑 1 个账号、且成功后不写全局状态，
-          # 若今天全量已成功仍应允许单独验证某个账号，否则手动调试永远被跳过
+          # 矩阵模式下每个 job 只跑 1 个账号、且成功后不写全局状态，
+          # 若沿用全局去重会把整轮全部账号一起跳过，故恒判为需要执行
           if [ -n "${ACCOUNT_INDEX:-}" ] && [ "${ACCOUNT_INDEX}" != "0" ]; then
             echo "skip=false" >> "$GITHUB_OUTPUT"
             echo "单账号验证模式（index=${ACCOUNT_INDEX}），跳过去重判断"
@@ -244,9 +261,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: temp/cookies
-          key: rainyun-cookies-${{ steps.hash.outputs.user_hash }}-${{ github.run_id }}
+          key: rainyun-cookies-${{ steps.hash.outputs.user_hash }}-acc${{ matrix.account }}-${{ github.run_id }}
           restore-keys: |
-            rainyun-cookies-${{ steps.hash.outputs.user_hash }}-
+            rainyun-cookies-${{ steps.hash.outputs.user_hash }}-acc${{ matrix.account }}-
       
       - name: 执行签到脚本
        # 开启debug查看完整过程
@@ -306,8 +323,11 @@ jobs:
           # 最大重试次数：1 = 失败账号最多重试一次（首次尝试 + 1 次重试）。
           # 单账号含 Cap PoW 约 2~3 分钟，重试到第 3 次会显著拉长多账号整轮耗时。
           MAX_RETRIES: "1"
-          # 仅执行第 N 个账号（1 起，留空=全部）。手动触发时可填 1 先跑通单账号
-          CHECKIN_ACCOUNT_INDEX: ${{ inputs.account_index }}
+          # 仅执行第 N 个账号（1 起，留空=全部）。矩阵模式下由 matrix.account 绑定，
+          # 使每个账号只在各自的 runner 上单独执行
+          CHECKIN_ACCOUNT_INDEX: ${{ matrix.account }}
+          # 通知标题附带账号标签，矩阵并发时 5 条推送可区分是哪个账号的结果
+          ACCOUNT_LABEL: "账号${{ matrix.account }}"
 
           # 通知上下文：让每次推送能看清是哪一次运行（时间/触发方式/日志链接）
           GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -321,7 +341,7 @@ jobs:
         if: always() && hashFiles('temp/cookies/**') != ''
         with:
           path: temp/cookies
-          key: rainyun-cookies-${{ steps.hash.outputs.user_hash }}-${{ github.run_id }}
+          key: rainyun-cookies-${{ steps.hash.outputs.user_hash }}-acc${{ matrix.account }}-${{ github.run_id }}
 
       # 签到脚本仅在全部账号成功时写入当天日期；失败则保留旧日期，下个时段继续重试
       - name: 保存签到状态缓存
@@ -331,7 +351,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: temp/checkin-state.txt
-          key: rainyun-state-${{ steps.hash.outputs.user_hash }}-${{ steps.today.outputs.date }}-${{ github.run_id }}
+          key: rainyun-state-${{ steps.hash.outputs.user_hash }}-acc${{ matrix.account }}-${{ steps.today.outputs.date }}-${{ github.run_id }}
 
       # 仅在本次缓存已成功保存后才清理旧缓存。
       # 原实现把清理放在签到之前：若本次运行未能保存新缓存（例如脚本在保存 cookie 前失败），
@@ -339,10 +359,10 @@ jobs:
       - name: 清理旧Cookie缓存
         if: always() && steps.savecookie.outcome == 'success'
         run: |
-          # 列出所有匹配的缓存，删除旧的，只保留最新的
-          gh cache list --key "rainyun-cookies-${{ steps.hash.outputs.user_hash }}-" --json key,id --jq '.[] | .id' | tail -n +2 | xargs -r gh cache delete || true
+          # 列出所有匹配的缓存，删除旧的，只保留最新的（按账号隔离，互不影响）
+          gh cache list --key "rainyun-cookies-${{ steps.hash.outputs.user_hash }}-acc${{ matrix.account }}-" --json key,id --jq '.[] | .id' | tail -n +2 | xargs -r gh cache delete || true
           # 状态缓存同理：只保留最新一条，避免每天多次运行累积条目
-          gh cache list --key "rainyun-state-${{ steps.hash.outputs.user_hash }}-" --json key,id --jq '.[] | .id' | tail -n +2 | xargs -r gh cache delete || true
+          gh cache list --key "rainyun-state-${{ steps.hash.outputs.user_hash }}-acc${{ matrix.account }}-" --json key,id --jq '.[] | .id' | tail -n +2 | xargs -r gh cache delete || true
         env:
           GH_TOKEN: ${{ github.token }}
 
