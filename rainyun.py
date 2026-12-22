@@ -2334,6 +2334,11 @@ def run_all_accounts():
                                 if title_already_done else "")
                 notification_title = (
                     f"{status_mark} 雨云签到 {success_count}/{total_count} 成功{title_suffix}")
+                # 矩阵模式（每账号独立 runner）下 5 个 job 各自推送，
+                # 标题不带账号标签时无法区分是哪一条账号的结果
+                account_label = os.getenv("ACCOUNT_LABEL", "").strip()
+                if account_label:
+                    notification_title += f"｜{account_label}"
                 notification_content = (
                     f"运行时间: {beijing_now.strftime('%Y-%m-%d %H:%M')}\n"
                     f"触发方式: {trigger_desc}\n"
