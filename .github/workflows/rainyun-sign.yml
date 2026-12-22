@@ -105,9 +105,10 @@ jobs:
     needs: test
     runs-on: ubuntu-latest
     # 防止脚本挂起（如外部服务无响应）长时间占用运行额度
-    # 最坏情况（6 个账号全部卡在 Cap 且各重试 3 次）约需 28 分钟，
-    # 留出余量避免被强杀时来不及发送兜底通知
-    timeout-minutes: 45
+    # v3.0 起单账号最坏路径变长：等 Cap 组件渲染 45s×2 + 签到确认窗口 240s +
+    # 补提交延长 60s×3，约 8 分钟/账号；多账号串行（MAX_WORKERS=1）再叠加
+    # MAX_RETRIES 时可能逼近旧上限，故放宽到 90 分钟，避免被强杀时来不及发兜底通知
+    timeout-minutes: 90
     permissions:
       contents: read
       actions: write  # 允许删除缓存
