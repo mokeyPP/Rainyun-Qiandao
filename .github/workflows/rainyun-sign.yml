@@ -111,9 +111,10 @@ jobs:
       # 任一账号失败不得取消其它账号，否则一个坏账号会连带全轮漏签
       fail-fast: false
       matrix:
-        account: [1, 2, 3, 4, 5]
-    # 手动触发填了 account_index 时只跑该账号（单账号调试），其余矩阵任务跳过
-    if: ${{ inputs.account_index == '' || inputs.account_index == '0' || inputs.account_index == format('{0}', matrix.account) }}
+        # 手动触发填了 account_index 时只跑该账号（单账号调试），留空或 0 跑全部账号。
+        # 注意：job 级 if 无法访问 matrix 上下文（会报 Unrecognized named-value: 'matrix'），
+        # 因此账号过滤必须放在矩阵定义处，由表达式决定展开哪些账号。
+        account: ${{ (inputs.account_index == '' || inputs.account_index == '0') && fromJSON('[1, 2, 3, 4, 5]') || fromJSON(format('[{0}]', inputs.account_index)) }}
     # 并发组按账号区分，避免不同账号互相顶掉排队运行。
     # 组名必须与顶层 concurrency 不同：父级与 job 级同名会导致该 job 被取消。
     concurrency:
