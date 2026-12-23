@@ -333,8 +333,10 @@ jobs:
           # 通知上下文：让每次推送能看清是哪一次运行（时间/触发方式/日志链接）
           GITHUB_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           TRIGGER_EVENT: ${{ github.event_name }}
-          # 定时任务恒为 true；手动触发时由 notify 输入决定（验证可关闭）
-          NOTIFY_ENABLED: ${{ github.event_name == 'schedule' && 'true' || inputs.notify }}
+          # 矩阵模式下本 job 不再自行推送：5 个账号各推一条太吵。
+          # 改为只落盘结果快照，由末尾的「汇总通知」job 合并成单条推送。
+          NOTIFY_ENABLED: "false"
+          RESULT_JSON_PATH: temp/result-acc${{ matrix.account }}.json
       
       - name: 保存Cookie缓存
         id: savecookie
@@ -367,134 +369,93 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
+      # 单账号结果上传为 artifact，供末尾的「汇总通知」job 统一汇总。
+      # always()：签到失败也必须上传，否则汇总通知只能报「未产出结果」而看不到真实原因；
+      # 必须放在清理临时文件之前，否则 temp 已被删除。
+      - name: 上传单账号结果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-acc${{ matrix.account }}
+          path: temp/result-acc${{ matrix.account }}.json
+          if-no-files-found: warn
+          retention-days: 1
+
       - name: 清理临时文件
         run: rm -rf temp
         if: always()  # 即使前面步骤失败也执行清理
 
-      # 兜底失败通知：保证每轮运行最多只发一条通知，与脚本内部通知互斥、不重复。
-      # - 签到脚本正常执行完（success）时，结果汇总已由脚本内部 notify 发出，此处不再发送；
-      # - 失败发生在签到脚本之前（环境/Python 版本/依赖安装）或脚本自身崩溃时，脚本内部的
-      #   notify 不会触发，若无此处兜底用户将收不到任何提示。
-      # 使用纯 shell + curl，不依赖 Python 与第三方库，确保早期失败也能推送。
-      - name: 失败通知
-        if: failure() && steps.signin.outcome != 'success'
+  # 汇总通知：矩阵各账号跑完后，把各自的 result-accN.json 合并成一条推送。
+  # 取代原先「每个账号各推一条、各 job 再各自兜底一条」的做法，
+  # 无论成功失败，每轮运行最多只发一条通知。
+  notify-summary:
+    name: 汇总通知
+    needs: sign-in
+    # always()：有账号失败也要照常汇总——失败明细正是通知要说的内容。
+    # 排除 skipped/cancelled：单测未过时 sign-in 被跳过，其告警已由 test job 自己发出，
+    # 此处再补一条「0/5 失败」只是重复打扰。
+    # 矩阵子任务失败不会让本 job 失败（fail-fast: false），因此到手即汇总。
+    if: ${{ always() && needs.sign-in.result != 'skipped' && needs.sign-in.result != 'cancelled' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 设置Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.15'
+
+      # 汇总脚本只依赖 requests（notify 模块的 HTTP 推送）。
+      # 不装全量 requirements：selenium 等浏览器依赖在这里用不到，装了只会拖慢。
+      - name: 安装通知依赖
+        run: pip install requests
+
+      # 全部账号都在产出快照前失败时没有任何 artifact。
+      # 下载失败不能让汇总 job 自己挂掉，否则连失败通知都发不出去。
+      - name: 下载各账号结果
+        uses: actions/download-artifact@v4
+        with:
+          pattern: result-acc*
+          path: artifacts
+          merge-multiple: true
+        continue-on-error: true
+
+      - name: 发送汇总通知
         env:
-          PUSH_KEY: ${{ secrets.PUSH_KEY }}
-          BARK_PUSH: ${{ secrets.BARK_PUSH }}
-          FSKEY: ${{ secrets.FSKEY }}
           PUSH_PLUS_TOKEN: ${{ secrets.PUSH_PLUS_TOKEN }}
           PUSH_PLUS_USER: ${{ secrets.PUSH_PLUS_USER }}
+          BARK_PUSH: ${{ secrets.BARK_PUSH }}
+          DD_BOT_SECRET: ${{ secrets.DD_BOT_SECRET }}
+          DD_BOT_TOKEN: ${{ secrets.DD_BOT_TOKEN }}
+          FSKEY: ${{ secrets.FSKEY }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_USER_ID: ${{ secrets.TG_USER_ID }}
+          PUSH_KEY: ${{ secrets.PUSH_KEY }}
+          SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
+          SMTP_SSL: ${{ secrets.SMTP_SSL }}
+          SMTP_EMAIL: ${{ secrets.SMTP_EMAIL }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          SMTP_NAME: ${{ secrets.SMTP_NAME }}
           REPO: ${{ github.repository }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           TRIGGER_EVENT: ${{ github.event_name }}
+          # 定时任务恒为 true；手动触发时由 notify 输入决定（验证可关闭）
           NOTIFY_ENABLED: ${{ github.event_name == 'schedule' && 'true' || inputs.notify }}
+          # 单账号调试（填了 account_index）只汇总 1 个账号，
+          # 否则其余 4 个账号会被误报成「未产出结果」
+          ACCOUNT_TOTAL: ${{ (inputs.account_index == '' || inputs.account_index == '0') && '5' || '1' }}
         run: |
-          # 原实现只认 PUSH_KEY（Server 酱），导致只用 Bark/飞书的用户
-          # 在「签到脚本根本没启动」这类环境失败时完全收不到告警。
-          # 现支持四种纯 curl 渠道，任一配置成功即算送达。
-          # 其中 PushPlus（PUSH_PLUS_TOKEN）即微信推送，签到脚本崩溃/未启动时也能送达微信。
-          if [ -z "$PUSH_KEY" ] && [ -z "$BARK_PUSH" ] && [ -z "$FSKEY" ] && [ -z "$PUSH_PLUS_TOKEN" ]; then
-            echo "未配置任何兜底通知渠道（PUSH_KEY / BARK_PUSH / FSKEY / PUSH_PLUS_TOKEN），跳过失败通知"
-            exit 0
-          fi
           if [ "$NOTIFY_ENABLED" = "false" ]; then
-            echo "已按输入关闭通知，跳过失败通知"
+            echo "已按输入关闭通知，跳过汇总推送"
             exit 0
           fi
-          # 脚本已经发出结果通知（成功或失败汇总）时不再补发，避免一天收到多条
-          if [ -f ".notify_sent" ]; then
-            echo "签到脚本已发出结果通知，跳过兜底通知"
-            exit 0
-          fi
-
-          case "$TRIGGER_EVENT" in
-            schedule) TRIGGER_DESC="定时任务" ;;
-            workflow_dispatch) TRIGGER_DESC="手动触发" ;;
-            *) TRIGGER_DESC="${TRIGGER_EVENT:-未知}" ;;
-          esac
-
-          TITLE="❌ 雨云签到运行失败"
-          DESP="仓库: ${REPO}"$'\n'"时间: $(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M') (北京时间)"$'\n'"触发: ${TRIGGER_DESC}"$'\n'"结果: 运行失败，签到可能未执行，请查看日志"$'\n'"链接: ${RUN_URL}"
-
-          SENT=0
-
-          # ---- Server 酱（兼容 Turbo 前缀 sctpNNNNt 与旧版 token）----
-          if [ -n "$PUSH_KEY" ]; then
-            if [[ "$PUSH_KEY" =~ ^sctp([0-9]+)t ]]; then
-              URL="https://${BASH_REMATCH[1]}.push.ft07.com/send/${PUSH_KEY}.send"
-            else
-              URL="https://sctapi.ftqq.com/${PUSH_KEY}.send"
-            fi
-            echo "正在发送失败通知到 Server 酱..."
-            # 必须设超时：端点接受连接后若不返回响应，裸 curl 会阻塞到 job 超时
-            RESP=$(curl -s --connect-timeout 10 --max-time 30 -X POST "$URL" \
-              --data-urlencode "title=${TITLE}" \
-              --data-urlencode "desp=${DESP}") || RESP=""
-            if echo "$RESP" | grep -qE '"(errno|code)":[[:space:]]*0'; then
-              SENT=1
-            else
-              echo "Server 酱推送失败: ${RESP:0:120}"
-            fi
-          fi
-
-          # ---- Bark（支持完整 URL 或仅 device key）----
-          if [ -n "$BARK_PUSH" ]; then
-            BARK_URL="$BARK_PUSH"
-            case "$BARK_URL" in
-              http*) ;;
-              *) BARK_URL="https://api.day.app/${BARK_PUSH}" ;;
-            esac
-            echo "正在发送失败通知到 Bark..."
-            PAYLOAD=$(jq -n --arg t "$TITLE" --arg b "$DESP" \
-              '{title:$t, body:$b, group:"雨云签到"}')
-            if curl -s --connect-timeout 10 --max-time 30 -X POST "$BARK_URL" \
-                 -H 'Content-Type: application/json' -d "$PAYLOAD" | grep -q '"code":200'; then
-              SENT=1
-            else
-              echo "Bark 推送失败"
-            fi
-          fi
-
-          # ---- 飞书自定义机器人 ----
-          if [ -n "$FSKEY" ]; then
-            echo "正在发送失败通知到飞书..."
-            PAYLOAD=$(jq -n --arg t "$TITLE" --arg b "$DESP" \
-              '{msg_type:"text", content:{text:($t + "\n" + $b)}}')
-            if curl -s --connect-timeout 10 --max-time 30 -X POST \
-                 "https://open.feishu.cn/open-apis/bot/v2/hook/${FSKEY}" \
-                 -H 'Content-Type: application/json' -d "$PAYLOAD" \
-                 | grep -qE '"(StatusCode|code)":[[:space:]]*0'; then
-              SENT=1
-            else
-              echo "飞书推送失败"
-            fi
-          fi
-
-          # ---- PushPlus（微信推送）----
-          if [ -n "$PUSH_PLUS_TOKEN" ]; then
-            echo "正在发送失败通知到 PushPlus（微信）..."
-            # 优先 jq；早期失败时 runner 可能还没装 jq（安装 Chrome 步骤里才 apt 装），
-            # 此时用 runner 自带的 python3 拼 JSON，保证环境类失败也能推到微信。
-            if command -v jq >/dev/null 2>&1; then
-              PAYLOAD=$(jq -n --arg t "$TITLE" --arg b "$DESP" --arg tk "$PUSH_PLUS_TOKEN" --arg tp "${PUSH_PLUS_USER:-}" \
-                '{token:$tk, title:$t, content:$b, template:"txt"} + (if $tp != "" then {topic:$tp} else {} end)')
-            else
-              PAYLOAD=$(python3 -c 'import json,sys;d={"token":sys.argv[1],"title":sys.argv[2],"content":sys.argv[3],"template":"txt"};print(json.dumps(d if not sys.argv[4] else dict(d,topic=sys.argv[4])))' \
-                "$PUSH_PLUS_TOKEN" "$TITLE" "$DESP" "${PUSH_PLUS_USER:-}")
-            fi
-            if curl -s --connect-timeout 10 --max-time 30 -X POST "http://www.pushplus.plus/send" \
-                 -H 'Content-Type: application/json' -d "$PAYLOAD" | grep -q '"code":200'; then
-              SENT=1
-            else
-              echo "PushPlus 推送失败"
-            fi
-          fi
-
-          if [ "$SENT" -eq 1 ]; then
-            echo "失败通知已至少送达一个渠道"
-          else
-            echo "所有兜底通知渠道均发送失败（不影响工作流结论）"
-          fi
+          # 脚本内部按 ok/skipped/failed 三态判定：只有所有渠道都失败才以非零退出
+          python summarize_notify.py --dir artifacts --accounts "$ACCOUNT_TOTAL" \
+            --repo "$REPO" --run-url "$RUN_URL" --trigger "$TRIGGER_EVENT" --send
 
   keepalive:
     name: Keepalive Workflow

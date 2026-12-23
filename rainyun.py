@@ -1422,6 +1422,51 @@ def format_points(points):
         return "未获取"
     return f"{value}（约 ¥{value / 2000:.2f}）"
 
+
+def write_result_snapshot(final_results, account_index, total_count, success_count, failed_count):
+    """把本轮结果落成 JSON 快照，供工作流的「汇总通知」job 收集。
+
+    矩阵模式下每个账号跑在独立 runner 上，各自推送会变成 5 条通知；
+    现改为各 job 只落盘快照（NOTIFY_ENABLED=false），由汇总 job 合并成一条。
+    未设置 RESULT_JSON_PATH 时不落盘，单机运行行为完全不变。
+    """
+    path = os.getenv("RESULT_JSON_PATH", "").strip()
+    if not path:
+        return ""
+    beijing_now = datetime.now(timezone.utc) + timedelta(hours=8)
+    payload = {
+        "account_index": account_index,
+        "account_label": os.getenv("ACCOUNT_LABEL", "").strip(),
+        "total": total_count,
+        "success_count": success_count,
+        "failed_count": failed_count,
+        "checked_at": beijing_now.strftime("%Y-%m-%d %H:%M"),
+        "results": [
+            {
+                # 缺失结果（理论上不会出现）也补成一行，避免汇总时丢账号
+                "username": (r or {}).get("username", ""),
+                "status": bool((r or {}).get("status")),
+                "msg": (r or {}).get("msg") or "",
+                "points": format_points((r or {}).get("points")),
+                "already_done": bool((r or {}).get("already_done")),
+            }
+            for r in final_results
+        ],
+    }
+    try:
+        directory = os.path.dirname(path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fp:
+            json.dump(payload, fp, ensure_ascii=False, indent=2)
+        logger.info(f"已写入结果快照: {path}")
+        return path
+    except Exception as snapshot_error:
+        # 快照写失败不影响签到结论，但汇总通知会缺这一行，需告警
+        logger.warning(f"写入结果快照失败: {snapshot_error}")
+        return ""
+
+
 def get_url_from_style(style):
     import re
     # 与验证码样式解析同理：re.search 返回 None 时直接 .group(1) 会抛误导性 AttributeError
@@ -2292,6 +2337,12 @@ def run_all_accounts():
             logger.info(f"已记录签到成功日期: {run_date}")
     elif accounts and failed_count == 0 and account_index > 0:
         logger.info("单账号验证模式：不写入全局签到状态，避免跳过其余账号")
+
+    # 矩阵模式（每账号一个 job）下本 job 不再自己推送：结果先落盘，
+    # 由工作流末尾的「汇总通知」job 把 5 个账号合并成一条推送。
+    # 未设置 RESULT_JSON_PATH（本地运行）时该调用直接返回，行为不变。
+    write_result_snapshot(final_results, account_index, len(accounts),
+                          success_count, failed_count)
 
     notify_only_failure = os.getenv("NOTIFY_ONLY_FAILURE", "false").lower() == "true"
 
