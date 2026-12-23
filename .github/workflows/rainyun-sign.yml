@@ -374,7 +374,7 @@ jobs:
       # 必须放在清理临时文件之前，否则 temp 已被删除。
       - name: 上传单账号结果
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: result-acc${{ matrix.account }}
           path: temp/result-acc${{ matrix.account }}.json
@@ -417,7 +417,7 @@ jobs:
       # 全部账号都在产出快照前失败时没有任何 artifact。
       # 下载失败不能让汇总 job 自己挂掉，否则连失败通知都发不出去。
       - name: 下载各账号结果
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v5
         with:
           pattern: result-acc*
           path: artifacts
