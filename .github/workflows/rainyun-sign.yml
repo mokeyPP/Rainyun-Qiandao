@@ -414,15 +414,20 @@ jobs:
       - name: 安装通知依赖
         run: pip install requests
 
-      # 全部账号都在产出快照前失败时没有任何 artifact。
-      # 下载失败不能让汇总 job 自己挂掉，否则连失败通知都发不出去。
+      # 用 runner 内置的 gh 取 artifact，不再引入 download-artifact action——
+      # 该 action 至今仍声明 Node.js 20 运行时，每轮都会报一条弃用告警。
+      # gh 会把每个 artifact 解压到 artifacts/<artifact名>/ 子目录，
+      # summarize_notify 递归扫描所有 JSON，目录层级不影响汇总。
       - name: 下载各账号结果
-        uses: actions/download-artifact@v5
-        with:
-          pattern: result-acc*
-          path: artifacts
-          merge-multiple: true
-        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p artifacts
+          # 全部账号都在产出快照前失败时没有 artifact；
+          # 取不到不能让这一步把汇总 job 弄挂，否则连失败通知都发不出去
+          gh run download "${{ github.run_id }}" --pattern 'result-acc*' --dir artifacts \
+            || echo "::warning::未取到任何账号快照，汇总将按「未产出结果」逐个报出"
 
       - name: 发送汇总通知
         env:
